@@ -23,8 +23,8 @@ REPO_NAME	:= $(shell echo '$(REPO_NAME)' | tr '[:upper:]' '[:lower:]')
 DOCKER_REPO ?= ghcr.io/$(REPO_ORG)/$(REPO_NAME)
 
 # The release a build is (1.2.3), which the binary reports and the image is
-# tagged with: CI sets it from the tag it builds. Empty, the binary is the
-# crate's version and the image is tagged with the commit.
+# tagged with: CI sets it from the tag it builds. Empty, the binary says dev
+# and the image is tagged with the commit.
 VERSION ?=
 ifdef VERSION
 	DOCKER_TAG	?= $(VERSION)

@@ -9,11 +9,11 @@ use clap::{Args, Parser, Subcommand};
 use myformer::server::{Server, SslMode, Tls};
 use myformer::{Config, Key, Log, import, transform};
 
-/// The release this build is (`MYFORMER_VERSION` at build time), else the
-/// crate's version.
+/// A release's version, which its build is given (the Dockerfile's
+/// MYFORMER_VERSION, set by CI from the tag it builds); any other build is dev.
 const VERSION: &str = match option_env!("MYFORMER_VERSION") {
     Some(v) if !v.is_empty() => v,
-    _ => env!("CARGO_PKG_VERSION"),
+    _ => "dev",
 };
 
 const ENVIRONMENT: &str = "\
@@ -79,6 +79,8 @@ enum Command {
         /// Dump directory
         dump: PathBuf,
     },
+    /// Print the version
+    Version,
 }
 
 #[derive(Args)]
@@ -170,6 +172,10 @@ fn run(cli: Cli, log: &Log) -> Result<()> {
                 rename: rename_schema,
             };
             import::run(&config, &common.key()?, &opts, log)
+        }
+        Command::Version => {
+            println!("myformer {VERSION}");
+            Ok(())
         }
     }
 }

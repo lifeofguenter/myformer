@@ -20,7 +20,7 @@ readonly bin="bin/${asset}"
 # The build has to have been given this version (make docker-build VERSION=):
 # a release whose binary calls itself something else would install under one
 # name and report another.
-said="$("${bin}" --version)"
+said="$("${bin}" version)"
 if [[ "${said}" != "myformer ${tag#v}" ]]; then
   echo "${bin} says \"${said}\", not \"myformer ${tag#v}\": build it with VERSION=${tag#v}" >&2
   exit 1

@@ -2,6 +2,9 @@
 
 [![ci](https://github.com/lifeofguenter/myformer/actions/workflows/ci.yml/badge.svg)](https://github.com/lifeofguenter/myformer/actions/workflows/ci.yml)
 [![Coverage Status](https://coveralls.io/repos/github/lifeofguenter/myformer/badge.svg?branch=main)](https://coveralls.io/github/lifeofguenter/myformer?branch=main)
+[![Release](https://img.shields.io/github/v/release/lifeofguenter/myformer)](https://github.com/lifeofguenter/myformer/releases/latest)
+[![Rust](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Flifeofguenter%2Fmyformer%2Fmain%2Frust-toolchain.toml&query=%24.toolchain.channel&label=rust&logo=rust)](rust-toolchain.toml)
+[![License: MIT](https://img.shields.io/github/license/lifeofguenter/myformer)](LICENSE)
 
 Anonymises and cuts MySQL Shell dumps (`util.dumpInstance`, `util.dumpSchemas`,
 `util.dumpTables`), so a production backup can go to development and test.
@@ -111,7 +114,7 @@ their references dangle.
 
 A tag `v1.2.3` is released once CI passes on it: the binary and its `.sha256`
 go to a GitHub release, and the image is tagged `1.2.3`, `1` and `latest`.
-`myformer --version` names the release.
+`myformer version` names the release; a build outside one says `dev`.
 
 ## Development
 

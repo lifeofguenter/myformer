@@ -10,7 +10,7 @@ FROM rust:1-slim-trixie AS build
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY src ./src
-# The release this build is, which `myformer --version` prints.
+# The release this build is, which `myformer version` prints; empty, dev.
 ARG MYFORMER_VERSION=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
