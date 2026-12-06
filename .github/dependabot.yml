@@ -1,0 +1,49 @@
+version: 2
+
+updates:
+  # The crates in Cargo.lock: one grouped PR a week.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  # The Rust release rust-toolchain.toml names: one grouped PR a week.
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      rust-toolchain:
+        patterns: ["*"]
+
+  # The actions in .github/workflows: one grouped PR a week.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # The images the Dockerfile builds on and runs on: one grouped PR a week.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
+
+  # The tests' MySQL in docker-compose.test.yml. The CI service in
+  # .github/workflows/ci.yml uses the same image: move both together.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker-compose:
+        patterns: ["*"]

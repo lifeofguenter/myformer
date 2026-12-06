@@ -1,1 +1,125 @@
 # myformer
+
+[![ci](https://github.com/lifeofguenter/myformer/actions/workflows/ci.yml/badge.svg)](https://github.com/lifeofguenter/myformer/actions/workflows/ci.yml)
+[![Coverage Status](https://coveralls.io/repos/github/lifeofguenter/myformer/badge.svg?branch=main)](https://coveralls.io/github/lifeofguenter/myformer?branch=main)
+
+Anonymises and cuts MySQL Shell dumps (`util.dumpInstance`, `util.dumpSchemas`,
+`util.dumpTables`), so a production backup can go to development and test.
+
+- `transform` writes a new dump that `util.loadDump` loads.
+- `import` loads the dump straight into a server, with the same rules applied.
+
+Both read the dump file by file and row by row: memory stays flat whatever the
+size of the dump.
+
+## Install
+
+```sh
+docker pull ghcr.io/lifeofguenter/myformer:1
+```
+
+or the `myformer-linux-amd64` binary from a release (glibc, built on Debian 13;
+check it against the `.sha256` beside it), or `cargo build --release`.
+
+## Usage
+
+```sh
+myformer transform -c myformer.yml /backups/shop /backups/shop-anon
+myformer import -c myformer.yml --host db.dev --user root --flush /backups/shop
+myformer import -c myformer.yml --host db.dev --ssl-ca ca.pem \
+  --rename-schema shop=shop_staging --flush /backups/shop
+```
+
+```sh
+docker run --rm -v /backups:/dumps -e MYFORMER_SECRET \
+  ghcr.io/lifeofguenter/myformer:1 transform -c shop/myformer.yml shop shop-anon
+```
+
+| Environment       |                                                                     |
+| ----------------- | ------------------------------------------------------------------- |
+| `MYFORMER_SECRET` | Same secret, same replacements on every run. Unset, new ones each run |
+| `MYSQL_PWD`       | Server password (`import`)                                          |
+
+`transform` refuses an output directory that exists. It writes nothing when the
+ruleset names a table or column the dump does not have.
+
+`import` needs `local_infile=ON` on the server. It refuses a schema that exists;
+`--flush` drops the schemas it loads into first. Sessions are set up as
+`util.loadDump` sets them up: the dump's time zone and character set, no
+foreign key or unique checks.
+
+`--rename-schema OLD=NEW` loads a schema as NEW; `--flush` then drops NEW, never
+OLD. Views, triggers, routines and events that name the schema in front of a
+dot (`shop.users`) are rewritten to the new name; names inside strings, as in
+dynamic SQL, are not. A table alias or a table named like the schema in front
+of a column (`shop.id`) reads the same and is rewritten too.
+
+TLS follows the mysql client's `--ssl-mode`: `PREFERRED` by default,
+`VERIFY_IDENTITY` with `--ssl-ca`. `VERIFY_IDENTITY` takes a certificate for the
+host signed by `--ssl-ca` or a public CA. There is no `VERIFY_CA`: with public
+CAs trusted, a check that skips the host name would accept any server. A Unix
+socket carries no TLS.
+
+## Ruleset
+
+```yaml
+tables:
+  users:                      # or shop.users where two schemas have one
+    columns:
+      email:
+        Email: qa+%s@example.com
+      login:
+        Ref: email            # the new value of email
+      name:
+        - Condition:
+            Contains: admin
+          Set: Admin
+        - Set: Jane Doe
+      phone:
+        Tel: "+27"
+      pin:
+        RandomInt: 4
+      avatar:
+        Set: ~                # NULL
+  orders:
+    keep: 100000
+    columns:
+      note:
+        Set: order note
+```
+
+| Rule                 | New value                                                   |
+| -------------------- | ----------------------------------------------------------- |
+| `Email: <pattern>`   | `%s` replaced by 16 hex characters                          |
+| `Tel: <prefix>`      | The prefix, `999` and 10 digits                             |
+| `RandomInt: <n>`     | A number of `n` digits (1 to 18)                            |
+| `Set: <value>`       | The value; `~` is NULL                                      |
+| `Ref: <column>`      | The new value of another column of the row                  |
+
+A column takes one rule or a list. In a list, the first rule whose `Condition`
+matches applies; a rule without one always matches. `Contains` ignores case.
+
+NULL and empty values are kept. `Email`, `Tel` and `RandomInt` replace the same
+original value with the same new one everywhere in the dump, so joins on those
+columns still match.
+
+`keep: <n>` keeps the `n` rows with the highest primary key: mysqlsh dumps rows
+in primary key order. Rows of other tables that point at a dropped row stay;
+their references dangle.
+
+## Releases
+
+A tag `v1.2.3` is released once CI passes on it: the binary and its `.sha256`
+go to a GitHub release, and the image is tagged `1.2.3`, `1` and `latest`.
+`myformer --version` names the release.
+
+## Development
+
+```sh
+make test       # starts the test MySQL (docker-compose.test.yml) first
+make e2e        # util.loadDump of a transformed dump matches `import`
+make coverage   # needs cargo-llvm-cov and cargo-nextest
+make test-down
+make fixture    # rebuilds tests/fixtures/dump from tests/fixtures/schema.sql
+make certs      # rebuilds the test MySQL's certificates in tests/fixtures/tls
+```

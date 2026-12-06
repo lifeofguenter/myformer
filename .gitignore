@@ -1,0 +1,16 @@
+.DS_Store
+/.idea/
+/.env
+/.playwright-mcp/
+
+# rust
+/target
+/coverage.json
+/lcov.info
+
+# python
+__pycache__/
+*.py[cod]
+
+# the binary copied out of the image
+/bin/

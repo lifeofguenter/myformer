@@ -1,0 +1,31 @@
+{
+    "schema": "shop",
+    "includesDdl": true,
+    "includesViewsDdl": true,
+    "includesData": true,
+    "tables": [
+        "nothing",
+        "odd name",
+        "events",
+        "orders",
+        "users"
+    ],
+    "views": [
+        "user_emails"
+    ],
+    "events": [],
+    "functions": [
+        "user_count"
+    ],
+    "procedures": [
+        "order_count"
+    ],
+    "basenames": {
+        "nothing": "shop@nothing",
+        "odd name": "shop@odd%20name",
+        "events": "shop@events",
+        "orders": "shop@orders",
+        "users": "shop@users",
+        "user_emails": "shop@user_emails"
+    }
+}

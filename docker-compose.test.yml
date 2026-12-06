@@ -1,0 +1,36 @@
+# The tests' MySQL on this machine: `make test` and `make coverage` start
+# it, `make test-down` removes it. CI gives the test job the same image,
+# settings and health check as a service (.github/workflows/ci.yml): change
+# both together. The port is the default in tests/common/mod.rs.
+#
+# MySQL 8 is the 8.4 LTS line, which the servers the dumps come from run;
+# its image carries the mysqlsh that tests/e2e.sh loads a dump with. Its
+# certificate is tests/fixtures/tls's, so the tests can check it.
+name: myformer-test
+
+services:
+  mysql:
+    image: mysql:8
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --innodb-redo-log-capacity=1073741824
+      - --skip-log-bin
+      - --innodb-flush-log-at-trx-commit=2
+      - --local-infile=ON
+      - --ssl-ca=/etc/mysql/tls/ca.pem
+      - --ssl-cert=/etc/mysql/tls/server-cert.pem
+      - --ssl-key=/etc/mysql/tls/server-key.pem
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports:
+      - "127.0.0.1:13306:3306"
+    volumes:
+      - ./tests/fixtures/tls:/etc/mysql/tls:ro
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 2s
+      timeout: 3s
+      retries: 90

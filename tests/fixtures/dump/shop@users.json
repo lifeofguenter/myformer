@@ -1,0 +1,46 @@
+{
+    "options": {
+        "schema": "shop",
+        "table": "users",
+        "columns": [
+            "id",
+            "email",
+            "login",
+            "name",
+            "phone",
+            "pin",
+            "bio",
+            "avatar",
+            "ip",
+            "flags",
+            "loc",
+            "meta",
+            "price",
+            "created_at",
+            "seen_at"
+        ],
+        "decodeColumns": {
+            "avatar": "FROM_BASE64",
+            "ip": "FROM_BASE64",
+            "flags": "FROM_BASE64",
+            "loc": "FROM_BASE64"
+        },
+        "defaultCharacterSet": "utf8mb4",
+        "fieldsTerminatedBy": "\t",
+        "fieldsEnclosedBy": "",
+        "fieldsOptionallyEnclosed": false,
+        "fieldsEscapedBy": "\\",
+        "linesTerminatedBy": "\n"
+    },
+    "triggers": [],
+    "includesData": true,
+    "includesDdl": true,
+    "extension": "tsv.zst",
+    "chunking": true,
+    "compression": "zstd",
+    "primaryIndex": [
+        "id"
+    ],
+    "partitions": [],
+    "basenames": {}
+}
