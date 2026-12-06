@@ -1,0 +1,184 @@
+name: ci
+
+# Lint, then the tests with coverage against a MySQL service and the check
+# that util.loadDump loads a transformed dump, then the image, with a check
+# of what the binary loads. A tag v1.2.3 publishes the image to ghcr.io
+# (1.2.3, 1 and latest) and the binary with its .sha256 as a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERM: xterm
+  CARGO_TERM_COLOR: always
+  # Warnings are failures here and nowhere else, so a laptop stays usable
+  # while nothing lands with one.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Which version is rust-toolchain.toml's to say, so nothing here names
+      # one.
+      - &rust
+        name: rust toolchain
+        run: rustup toolchain install
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-lint-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-lint-
+      - name: fmt
+        run: make fmt
+      - name: clippy
+        run: make lint
+
+  # docker-compose.test.yml runs the same MySQL on a laptop.
+  test:
+    runs-on: ubuntu-latest
+    needs: [lint]
+    # A hung test fails the run here instead of holding the runner.
+    timeout-minutes: 20
+    services:
+      myformer-test-mysql:
+        image: mysql:8
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 13306:3306
+        options: >-
+          --tmpfs /var/lib/mysql
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 90
+    env:
+      MYFORMER_TEST_MYSQL_ADDR: 127.0.0.1:13306
+    steps:
+      - uses: actions/checkout@v7
+      # A service takes no command and starts before the checkout, so the
+      # flags and the certificate docker-compose.test.yml starts MySQL with
+      # are set on the running server. --skip-log-bin cannot be, and nothing
+      # the tests check depends on it.
+      - name: mysql settings
+        env:
+          CONTAINER: ${{ job.services.myformer-test-mysql.id }}
+        run: |
+          docker cp tests/fixtures/tls "$CONTAINER:/etc/mysql/tls"
+          docker exec -e MYSQL_PWD=root "$CONTAINER" mysql -uroot -e "
+            SET GLOBAL local_infile = ON;
+            SET GLOBAL innodb_redo_log_capacity = 1073741824;
+            SET GLOBAL innodb_flush_log_at_trx_commit = 2;
+            SET GLOBAL ssl_ca = '/etc/mysql/tls/ca.pem';
+            SET GLOBAL ssl_cert = '/etc/mysql/tls/server-cert.pem';
+            SET GLOBAL ssl_key = '/etc/mysql/tls/server-key.pem';
+            ALTER INSTANCE RELOAD TLS;"
+      - *rust
+      - name: llvm tools
+        run: rustup component add llvm-tools-preview
+      # A prebuilt binary rather than `cargo install`, which is minutes of
+      # compiling on every cache miss.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4,cargo-nextest@0.9.152
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-test-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-test-
+      - name: test + coverage
+        run: make coverage-run
+      # Separate steps, because make stops at the first prerequisite that
+      # fails: a failing test would take the report with it.
+      - name: test summary
+        if: ${{ !cancelled() }}
+        run: make -s test-summary >> "$GITHUB_STEP_SUMMARY"
+      - name: coverage report
+        if: always()
+        run: make coverage-report
+      - name: coverage floor
+        if: always()
+        run: make coverage-gate
+      # Coveralls keeps the coverage history and comments on pull requests.
+      - name: upload coverage to Coveralls
+        if: ${{ !cancelled() && hashFiles('lcov.info') != '' }}
+        uses: coverallsapp/github-action@v2
+        with:
+          file: lcov.info
+          format: lcov
+      - name: e2e
+        run: make e2e
+        env:
+          MYFORMER_E2E_CONTAINER: ${{ job.services.myformer-test-mysql.id }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage
+          path: coverage.json
+          if-no-files-found: warn
+
+  build:
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: image
+        run: make docker-build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+      - name: the binary, out of the image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          make binary
+          # glibc and libgcc only: what every Debian host and the image have.
+          # Anything else a dependency pulled in (OpenSSL, say) would not
+          # load there. Without readelf the check would pass on nothing.
+          command -v readelf > /dev/null
+          extra="$(readelf -d bin/myformer-linux-amd64 \
+            | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' \
+            | grep -vxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2' || true)"
+          if [ -n "$extra" ]; then
+            echo "::error::bin/myformer-linux-amd64 needs $(echo $extra), which a Debian host does not have" >&2
+            exit 1
+          fi
+          bin/myformer-linux-amd64 version
+      - name: publish
+        if: steps.version.outputs.version != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          make publish
+          scripts/release.sh "$GITHUB_REF_NAME"

@@ -1,0 +1,10 @@
+target
+bin
+tests
+tools
+scripts
+.git
+.github
+.idea
+coverage.json
+*.md

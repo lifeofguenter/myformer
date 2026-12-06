@@ -1,0 +1,16 @@
+# The coverage run's test runner (make coverage-run sets NEXTEST_PROFILE=ci):
+# every test runs, the log shows the failures and the summary line, and the
+# results go to a JUnit file that scripts/test-summary.py renders for the run
+# page.
+
+# Where the JUnit file lands, whatever target directory cargo-llvm-cov uses.
+[store]
+dir = "target/nextest"
+
+[profile.ci]
+fail-fast = false
+status-level = "fail"
+final-status-level = "fail"
+
+[profile.ci.junit]
+path = "junit.xml"

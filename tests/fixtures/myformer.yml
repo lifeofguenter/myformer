@@ -1,0 +1,32 @@
+# The ruleset the tests and tests/e2e.sh run against tests/fixtures/dump.
+tables:
+  users:
+    columns:
+      email:
+        Email: qa+%s@example.com
+      login:
+        Ref: email
+      name:
+        - Condition:
+            Contains: "'c'"
+          Set: O'Neil
+        - Set: Jane Doe
+      phone:
+        Tel: "+27"
+      pin:
+        RandomInt: 4
+      bio:
+        - Condition:
+            Contains: "@"
+          Set: "[redacted]"
+      avatar:
+        Set: ~
+      ip:
+        Set: 127.0.0.1
+  shop.orders:
+    keep: 2000
+    columns:
+      note:
+        Set: order note
+  events:
+    keep: 3

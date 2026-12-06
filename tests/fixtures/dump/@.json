@@ -1,0 +1,41 @@
+{
+    "dumper": "mysqlsh Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL))",
+    "version": "2.0.1",
+    "origin": "dumpSchemas",
+    "options": {
+        "bytesPerChunk": "128k",
+        "compression": "zstd;level=4",
+        "consistent": false,
+        "showProgress": false
+    },
+    "schemas": [
+        "shop"
+    ],
+    "basenames": {
+        "shop": "shop"
+    },
+    "defaultCharacterSet": "utf8mb4",
+    "tzUtc": true,
+    "bytesPerChunk": 128000,
+    "user": "root",
+    "hostname": "a36bd8272214",
+    "server": "a36bd8272214",
+    "serverVersion": "8.4.13",
+    "binlogFile": "binlog.000002",
+    "binlogPosition": 1651356,
+    "gtidExecuted": "",
+    "gtidExecutedInconsistent": true,
+    "consistent": false,
+    "targetVersion": "8.4.10",
+    "partialRevokes": false,
+    "compatibilityOptions": [],
+    "capabilities": [
+        {
+            "id": "partition_awareness",
+            "description": "Partition awareness - dumper treats each partition as a separate table, improving both dump and load times.",
+            "versionRequired": "8.0.27"
+        }
+    ],
+    "checksum": false,
+    "begin": "2026-12-06 20:54:22"
+}

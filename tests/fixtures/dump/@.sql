@@ -1,0 +1,5 @@
+-- MySQLShell dump 2.0.1  Distrib Ver 8.4.10 for Linux on aarch64 - for MySQL 8.4.10 (MySQL Community Server (GPL)), for Linux (aarch64)
+--
+-- Host: 127.0.0.1
+-- ------------------------------------------------------
+-- Server version	8.4.13

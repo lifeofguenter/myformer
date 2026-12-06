@@ -1,0 +1,50 @@
+{
+    "end": "2026-12-06 20:54:22",
+    "dataBytes": 1497449,
+    "tableDataBytes": {
+        "shop": {
+            "orders": 1496790,
+            "users": 554,
+            "events": 97,
+            "odd name": 8,
+            "nothing": 0
+        }
+    },
+    "tableRows": {
+        "shop": {
+            "orders": 30000,
+            "users": 4,
+            "events": 5,
+            "odd name": 2,
+            "nothing": 0
+        }
+    },
+    "chunkFileBytes": {
+        "shop@orders@18.tsv.zst": 76500,
+        "shop@orders@@19.tsv.zst": 76500,
+        "shop@orders@17.tsv.zst": 76500,
+        "shop@orders@10.tsv.zst": 76500,
+        "shop@orders@15.tsv.zst": 76500,
+        "shop@orders@11.tsv.zst": 76500,
+        "shop@orders@16.tsv.zst": 76500,
+        "shop@orders@13.tsv.zst": 76500,
+        "shop@orders@7.tsv.zst": 76500,
+        "shop@orders@9.tsv.zst": 76500,
+        "shop@orders@6.tsv.zst": 73503,
+        "shop@nothing@@0.tsv.zst": 0,
+        "shop@orders@12.tsv.zst": 76500,
+        "shop@events@p2@@0.tsv.zst": 42,
+        "shop@odd%20name@@0.tsv.zst": 8,
+        "shop@users@@0.tsv.zst": 554,
+        "shop@events@p1@@0.tsv.zst": 21,
+        "shop@orders@0.tsv.zst": 68787,
+        "shop@orders@1.tsv.zst": 72000,
+        "shop@orders@2.tsv.zst": 72000,
+        "shop@events@p0@@0.tsv.zst": 34,
+        "shop@orders@3.tsv.zst": 72000,
+        "shop@orders@4.tsv.zst": 72000,
+        "shop@orders@5.tsv.zst": 72000,
+        "shop@orders@14.tsv.zst": 76500,
+        "shop@orders@8.tsv.zst": 76500
+    }
+}
