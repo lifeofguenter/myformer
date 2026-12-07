@@ -43,6 +43,9 @@ pub struct Table {
     pub name: String,
     pub basename: String,
     pub columns: Vec<String>,
+    /// The primary key's columns, as mysqlsh records them; empty where it
+    /// records none.
+    pub primary_key: Vec<String>,
     /// Column and the function LOAD DATA decodes it with, as `decodeColumns`.
     pub decode: Vec<(String, String)>,
     pub charset: Option<String>,
@@ -148,6 +151,8 @@ struct RawTable {
     partitions: Vec<String>,
     #[serde(default)]
     basenames: HashMap<String, String>,
+    #[serde(default)]
+    primary_index: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -262,6 +267,7 @@ impl Dump {
             name: name.to_string(),
             basename: basename.to_string(),
             columns: o.columns,
+            primary_key: raw.primary_index,
             decode,
             charset: o.default_character_set,
             dialect: Dialect {

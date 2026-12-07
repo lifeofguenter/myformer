@@ -1,7 +1,7 @@
 //! `import` of the fixture dump into the test MySQL.
 //!
-//! One test per schema the imports go into: `shop`, and `shop_copy` for
-//! --rename-schema.
+//! One test per schema the imports go into: `shop`, `shop_copy` for
+//! --rename-schema, and `shop_follow` for a ruleset with `follow`.
 
 mod common;
 
@@ -173,6 +173,48 @@ fn imports_the_dump_as_load_dump_would() {
         common::rows(&mut conn, "SELECT COUNT(*) FROM shop.orders"),
         [text(&["2000"])]
     );
+}
+
+#[test]
+fn imports_only_the_rows_that_point_at_kept_rows() {
+    let Some((server, mut conn)) = common::mysql() else {
+        return;
+    };
+    conn.query_drop("DROP DATABASE IF EXISTS shop_follow")
+        .unwrap();
+    let config = Config::parse(
+        "tables:\n  users:\n    keep: 2\n  orders:\n    follow:\n      user_id: users\n",
+    )
+    .unwrap();
+    import::run(
+        &config,
+        &common::key(),
+        &renamed(&server, false, &[("shop", "shop_follow")]),
+        &Log::discard(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        common::rows(
+            &mut conn,
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM shop_follow.users"
+        ),
+        [text(&["3,4"])]
+    );
+    // Orders go to users 1 to 4 in turn; the foreign key holds.
+    assert_eq!(
+        common::rows(
+            &mut conn,
+            "SELECT o.user_id, COUNT(*) FROM shop_follow.orders o \
+             JOIN shop_follow.users u ON u.id = o.user_id GROUP BY o.user_id ORDER BY o.user_id",
+        ),
+        [text(&["3", "7500"]), text(&["4", "7500"])]
+    );
+    assert_eq!(
+        common::rows(&mut conn, "SELECT COUNT(*) FROM shop_follow.orders"),
+        [text(&["15000"])]
+    );
+    conn.query_drop("DROP DATABASE shop_follow").unwrap();
 }
 
 #[test]

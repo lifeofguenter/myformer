@@ -22,7 +22,7 @@ use crate::codec::Compression;
 use crate::config::Config;
 use crate::dump::{Dump, Part, Table};
 use crate::plan::TablePlan;
-use crate::rules::{Key, TableRules};
+use crate::rules::{Key, RowFilter, TableRules};
 use crate::server::Server;
 use crate::sql::{quote_name, quote_string, rename_schemas, statements};
 use crate::stream::{self, Source};
@@ -278,6 +278,7 @@ fn load(
                 &id,
                 statement,
                 plan.rules.clone(),
+                plan.filter.clone(),
                 &job,
                 key,
                 stop,
@@ -333,6 +334,7 @@ fn load_one(
     id: &str,
     statement: String,
     rules: Option<Arc<TableRules>>,
+    filter: Option<Arc<RowFilter>>,
     job: &Load,
     key: &Key,
     stop: &Arc<AtomicBool>,
@@ -347,6 +349,7 @@ fn load_one(
                 path: &path,
                 compression,
                 skip,
+                filter: filter.as_deref(),
                 rules: rules.as_deref(),
                 key: &key,
                 stop: &stop,

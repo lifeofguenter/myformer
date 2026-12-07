@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Publishes the binary the build job copied out of the image as the release
-# of the tag CI is building, with the digest beside it, so a download can be
-# checked against what was built.
+# Publishes the binaries the build jobs made as the release of the tag CI is
+# building, each with its digest beside it, so a download can be checked
+# against what was built. scripts/check-binary.sh has checked each one where
+# it was built.
 
 set -euo pipefail
 
@@ -14,23 +15,27 @@ fi
 
 : "${GH_TOKEN:?a token with write access to the repository is needed}"
 
-readonly asset='myformer-linux-amd64'
-readonly bin="bin/${asset}"
+# Every one or none: a release without one of them would look complete.
+readonly assets=(
+  myformer-linux-amd64
+  myformer-linux-arm64
+  myformer-darwin-arm64
+  myformer-windows-amd64.exe
+)
 
-# The build has to have been given this version (make docker-build VERSION=):
-# a release whose binary calls itself something else would install under one
-# name and report another.
-said="$("${bin}" version)"
-if [[ "${said}" != "myformer ${tag#v}" ]]; then
-  echo "${bin} says \"${said}\", not \"myformer ${tag#v}\": build it with VERSION=${tag#v}" >&2
-  exit 1
-fi
-
-(cd bin && sha256sum "${asset}" > "${asset}.sha256")
+files=()
+for asset in "${assets[@]}"; do
+  if [[ ! -f "bin/${asset}" ]]; then
+    echo "bin/${asset} is missing" >&2
+    exit 1
+  fi
+  (cd bin && sha256sum "${asset}" > "${asset}.sha256")
+  files+=("bin/${asset}" "bin/${asset}.sha256")
+done
 
 gh release create "${tag}" \
   --title "${tag}" \
   --generate-notes \
-  "${bin}" "${bin}.sha256"
+  "${files[@]}"
 
 echo "released ${tag}"

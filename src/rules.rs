@@ -5,7 +5,8 @@
 //! with nothing kept in memory. Without the key the replacements say nothing
 //! about the originals.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -53,7 +54,82 @@ impl Key {
 #[derive(Debug, Default)]
 pub struct TableSettings {
     pub keep: Option<u64>,
+    pub follow: Vec<Follow>,
     pub rules: Option<Arc<TableRules>>,
+}
+
+/// A column that points at the one-column primary key of another table, the
+/// followed one, which has `keep`: a row stays only where the column is NULL
+/// or holds the key of a row the followed table keeps.
+#[derive(Debug, Clone)]
+pub struct Follow {
+    column: usize,
+    encoding: Encoding,
+    /// The followed table, as an index into `dump.tables`.
+    pub table: usize,
+    /// Its primary key, as an index into its columns.
+    pub key: usize,
+    key_encoding: Encoding,
+}
+
+/// The keys of the rows a followed table keeps, decoded.
+pub type Keys = HashSet<Vec<u8>>;
+
+impl Follow {
+    /// Adds the key of `row`, a row the followed table keeps, to `keys`.
+    pub fn add_key(&self, row: &[u8], keys: &mut Keys) -> Result<()> {
+        let Some(field) = nth_field(row, self.key) else {
+            bail!("row has fewer than {} fields", self.key + 1);
+        };
+        if field != tsv::NULL {
+            keys.insert(decoded(self.key_encoding, field)?.into_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Which rows of a table stay, by what they point at (`follow`).
+#[derive(Debug)]
+pub struct RowFilter {
+    checks: Vec<(usize, Encoding, Arc<Keys>)>,
+}
+
+impl RowFilter {
+    /// `keys` gives the kept keys of each follow's table.
+    pub fn new(follow: &[Follow], keys: impl Fn(&Follow) -> Arc<Keys>) -> Self {
+        RowFilter {
+            checks: follow
+                .iter()
+                .map(|f| (f.column, f.encoding, keys(f)))
+                .collect(),
+        }
+    }
+
+    /// Whether `row`, without its newline, stays.
+    pub fn keeps(&self, row: &[u8]) -> Result<bool> {
+        for (column, encoding, keys) in &self.checks {
+            let Some(field) = nth_field(row, *column) else {
+                bail!("row has fewer than {} fields", column + 1);
+            };
+            if field == tsv::NULL {
+                continue;
+            }
+            if !keys.contains(decoded(*encoding, field)?.as_ref()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The field at `index` of a row, as written.
+fn nth_field(row: &[u8], index: usize) -> Option<&[u8]> {
+    let mut tabs = memchr_iter(b'\t', row);
+    let mut start = 0;
+    for _ in 0..index {
+        start = tabs.next()? + 1;
+    }
+    Some(&row[start..tabs.next().unwrap_or(row.len())])
 }
 
 /// Binds the ruleset to the dump's tables, keyed by their index in
@@ -62,6 +138,7 @@ pub struct TableSettings {
 pub fn bind(config: &Config, dump: &Dump) -> Result<HashMap<usize, TableSettings>> {
     let mut out: HashMap<usize, TableSettings> = HashMap::new();
     let mut claimed: HashMap<usize, &str> = HashMap::new();
+    let mut bound: Vec<(usize, &TableConfig)> = Vec::new();
     let mut problems = Vec::new();
     for tc in &config.tables {
         let matches: Vec<usize> = dump
@@ -89,16 +166,85 @@ pub fn bind(config: &Config, dump: &Dump) -> Result<HashMap<usize, TableSettings
                         i,
                         TableSettings {
                             keep: tc.keep,
+                            follow: Vec::new(),
                             rules: rules.map(Arc::new),
                         },
                     );
+                    bound.push((i, tc));
                 }
                 Err(e) => problems.push(format!("{}: {e}", table.id())),
             }
         }
     }
+    // Once every table's keep is known.
+    for (i, tc) in bound {
+        if tc.follow.is_empty() {
+            continue;
+        }
+        match follows(tc, i, dump, &out) {
+            Ok(follow) => out.get_mut(&i).expect("bound").follow = follow,
+            Err(e) => problems.push(format!("{}: {e}", dump.tables[i].id())),
+        }
+    }
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
+    }
+    Ok(out)
+}
+
+/// Resolves `tc.follow` for table `i`: the followed table by name, in the
+/// table's own schema unless it names one.
+fn follows(
+    tc: &TableConfig,
+    i: usize,
+    dump: &Dump,
+    settings: &HashMap<usize, TableSettings>,
+) -> Result<Vec<Follow>> {
+    let table = &dump.tables[i];
+    if !table.dialect.is_default() {
+        bail!("follow needs the default dialect (tab separated, backslash escaped)");
+    }
+    let mut out = Vec::new();
+    for (column, target) in &tc.follow {
+        let Some(index) = table.columns.iter().position(|c| c == column) else {
+            bail!("no column {column}");
+        };
+        let (schema, name) = target
+            .split_once('.')
+            .unwrap_or((table.schema.as_str(), target.as_str()));
+        let Some(t) = dump
+            .tables
+            .iter()
+            .position(|x| x.schema == schema && x.name == name)
+        else {
+            bail!("{column}: follows {schema}.{name}, which the dump does not have");
+        };
+        let followed = &dump.tables[t];
+        if t == i {
+            bail!("{column}: follows its own table");
+        }
+        if settings.get(&t).and_then(|s| s.keep).is_none() {
+            bail!("{column}: follows {}, which has no keep", followed.id());
+        }
+        let [key] = followed.primary_key.as_slice() else {
+            bail!(
+                "{column}: follows {}, whose primary key is not one column",
+                followed.id()
+            );
+        };
+        let Some(key_index) = followed.columns.iter().position(|c| c == key) else {
+            bail!(
+                "{column}: follows {}, which has no column {key}",
+                followed.id()
+            );
+        };
+        out.push(Follow {
+            column: index,
+            encoding: encoding_of(table, column)?,
+            table: t,
+            key: key_index,
+            key_encoding: encoding_of(followed, key)?,
+        });
     }
     Ok(out)
 }
@@ -108,6 +254,23 @@ enum Encoding {
     Text,
     Base64,
     Hex,
+}
+
+/// How a column's values are written: a column LOAD DATA decodes some other
+/// way can only be left alone.
+fn encoding_of(table: &Table, column: &str) -> Result<Encoding> {
+    let decoded_with = table
+        .decode
+        .iter()
+        .find(|(c, _)| c == column)
+        .map(|(_, f)| f.as_str())
+        .unwrap_or_default();
+    match decoded_with {
+        "" => Ok(Encoding::Text),
+        "FROM_BASE64" => Ok(Encoding::Base64),
+        "UNHEX" => Ok(Encoding::Hex),
+        other => bail!("column {column} is decoded with {other}, which rules cannot write"),
+    }
 }
 
 #[derive(Debug)]
@@ -154,23 +317,6 @@ fn compile(tc: &TableConfig, table: &Table) -> Result<Option<TableRules>> {
         return Ok(None);
     }
     let index_of = |name: &str| table.columns.iter().position(|c| c == name);
-    let decoded_with = |column: &str| {
-        table
-            .decode
-            .iter()
-            .find(|(c, _)| c == column)
-            .map(|(_, f)| f.as_str())
-            .unwrap_or_default()
-    };
-    // A column LOAD DATA decodes some other way can only be left alone.
-    let encoding_of = |column: &str| -> Result<Encoding> {
-        match decoded_with(column) {
-            "" => Ok(Encoding::Text),
-            "FROM_BASE64" => Ok(Encoding::Base64),
-            "UNHEX" => Ok(Encoding::Hex),
-            other => bail!("column {column} is decoded with {other}, which rules cannot write"),
-        }
-    };
     let mut encodings = vec![Encoding::Text; table.columns.len()];
 
     let mut columns = Vec::new();
@@ -180,7 +326,7 @@ fn compile(tc: &TableConfig, table: &Table) -> Result<Option<TableRules>> {
         let Some(index) = index_of(&cc.name) else {
             bail!("no column {}", cc.name);
         };
-        encodings[index] = encoding_of(&cc.name)?;
+        encodings[index] = encoding_of(table, &cc.name)?;
         width = width.max(index + 1);
         let mut alternatives = Vec::new();
         let mut is_ref = false;
@@ -201,7 +347,7 @@ fn compile(tc: &TableConfig, table: &Table) -> Result<Option<TableRules>> {
                     if src == index {
                         bail!("{}: Ref to itself", cc.name);
                     }
-                    encodings[src] = encoding_of(source)?;
+                    encodings[src] = encoding_of(table, source)?;
                     width = width.max(src + 1);
                     is_ref = true;
                     Compiled::Ref(src)
@@ -232,11 +378,16 @@ fn compile(tc: &TableConfig, table: &Table) -> Result<Option<TableRules>> {
 }
 
 fn decode(encoding: Encoding, field: &[u8]) -> Result<Vec<u8>> {
+    Ok(decoded(encoding, field)?.into_owned())
+}
+
+/// A field's value, borrowed where it is written as it is.
+fn decoded(encoding: Encoding, field: &[u8]) -> Result<Cow<'_, [u8]>> {
     let text = tsv::unescape(field);
     Ok(match encoding {
-        Encoding::Text => text.into_owned(),
-        Encoding::Base64 => BASE64.decode(&text)?,
-        Encoding::Hex => HEXUPPER_PERMISSIVE.decode(&text)?,
+        Encoding::Text => text,
+        Encoding::Base64 => Cow::Owned(BASE64.decode(&text)?),
+        Encoding::Hex => Cow::Owned(HEXUPPER_PERMISSIVE.decode(&text)?),
     })
 }
 
@@ -404,6 +555,7 @@ mod tests {
             name: "users".into(),
             basename: "shop@users".into(),
             columns: columns.iter().map(|c| c.to_string()).collect(),
+            primary_key: vec!["id".into()],
             decode: decode
                 .iter()
                 .map(|(c, f)| (c.to_string(), f.to_string()))
@@ -426,6 +578,23 @@ mod tests {
                 chunked: true,
                 files: vec!["shop@users@@0.tsv.zst".into()],
             }],
+        }
+    }
+
+    fn named(mut t: Table, name: &str) -> Table {
+        t.name = name.into();
+        t
+    }
+
+    fn dump_of(tables: Vec<Table>) -> Dump {
+        Dump {
+            dir: std::path::PathBuf::new(),
+            tz_utc: true,
+            charset: "utf8mb4".into(),
+            schemas: Vec::new(),
+            tables,
+            files: Default::default(),
+            rows: HashMap::new(),
         }
     }
 
@@ -593,6 +762,161 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("default dialect")
+        );
+    }
+
+    #[test]
+    fn fields_by_index() {
+        assert_eq!(nth_field(b"a\tbb\t", 0), Some(&b"a"[..]));
+        assert_eq!(nth_field(b"a\tbb\t", 1), Some(&b"bb"[..]));
+        assert_eq!(nth_field(b"a\tbb\t", 2), Some(&b""[..]));
+        assert_eq!(nth_field(b"a\tbb\t", 3), None);
+        assert_eq!(nth_field(b"", 0), Some(&b""[..]));
+    }
+
+    #[test]
+    fn follow_keeps_rows_that_point_at_kept_keys_or_nowhere() {
+        let follow = Follow {
+            column: 1,
+            encoding: Encoding::Text,
+            table: 0,
+            key: 0,
+            key_encoding: Encoding::Text,
+        };
+        let mut keys = Keys::new();
+        for row in [
+            "3\ta@example.com",
+            "4\tb@example.com",
+            "a\\tb\tx",
+            "\\\\N\tx",
+            "\\N\tnull",
+        ] {
+            follow.add_key(row.as_bytes(), &mut keys).unwrap();
+        }
+        let keys = Arc::new(keys);
+        let filter = RowFilter::new(std::slice::from_ref(&follow), |_| keys.clone());
+        assert!(filter.keeps(b"1\t3\tx").unwrap());
+        assert!(filter.keeps(b"2\t4").unwrap());
+        assert!(!filter.keeps(b"3\t2\tx").unwrap());
+        assert!(!filter.keeps(b"4\t33\tx").unwrap());
+        assert!(filter.keeps(b"5\t\\N\tx").unwrap(), "NULL points nowhere");
+        assert!(filter.keeps(b"6\ta\\tb").unwrap(), "compared unescaped");
+        assert!(
+            filter.keeps(b"7\t\\\\N").unwrap(),
+            "a backslash and N is a value"
+        );
+        assert!(filter.keeps(b"8").is_err());
+
+        // Both sides decoded: base64 here, hex there.
+        let follow = Follow {
+            column: 0,
+            encoding: Encoding::Base64,
+            table: 0,
+            key: 1,
+            key_encoding: Encoding::Hex,
+        };
+        let mut keys = Keys::new();
+        follow.add_key(b"1\t3132", &mut keys).unwrap();
+        assert!(follow.add_key(b"1", &mut keys).is_err());
+        let keys = Arc::new(keys);
+        let filter = RowFilter::new(std::slice::from_ref(&follow), |_| keys.clone());
+        assert!(filter.keeps(b"MTI=").unwrap());
+        assert!(!filter.keeps(b"MTM=").unwrap());
+    }
+
+    #[test]
+    fn bind_refuses_a_follow_it_cannot_keep_to() {
+        let videos = named(table(&["id", "title"], &[]), "videos");
+        let mut pair = named(table(&["a", "b"], &[]), "pair");
+        pair.primary_key = vec!["a".into(), "b".into()];
+        let tags = named(table(&["tag_id", "video_id"], &[]), "tags_videos");
+        let mut quoted = named(table(&["id", "video_id"], &[]), "quoted");
+        quoted.dialect.fields_enclosed_by = "\"".into();
+        let dump = dump_of(vec![videos, pair, tags, quoted]);
+        let err = |yaml: &str| {
+            bind(&Config::parse(yaml).unwrap(), &dump)
+                .unwrap_err()
+                .to_string()
+        };
+        let follows = |target: &str| {
+            err(&format!(
+                "tables:\n  videos:\n    keep: 1\n  pair:\n    keep: 1\n  tags_videos:\n    follow:\n      video_id: {target}\n"
+            ))
+        };
+        assert_eq!(
+            follows("films"),
+            "shop.tags_videos: video_id: follows shop.films, which the dump does not have"
+        );
+        assert_eq!(
+            follows("other.videos"),
+            "shop.tags_videos: video_id: follows other.videos, which the dump does not have"
+        );
+        assert_eq!(
+            follows("tags_videos"),
+            "shop.tags_videos: video_id: follows its own table"
+        );
+        assert_eq!(
+            follows("pair"),
+            "shop.tags_videos: video_id: follows shop.pair, whose primary key is not one column"
+        );
+        assert_eq!(
+            err("tables:\n  tags_videos:\n    follow:\n      video_id: videos\n"),
+            "shop.tags_videos: video_id: follows shop.videos, which has no keep"
+        );
+        assert_eq!(
+            err(
+                "tables:\n  videos:\n    keep: 1\n  tags_videos:\n    follow:\n      vid: videos\n"
+            ),
+            "shop.tags_videos: no column vid"
+        );
+        assert!(
+            err(
+                "tables:\n  videos:\n    keep: 1\n  quoted:\n    follow:\n      video_id: videos\n"
+            )
+            .starts_with("shop.quoted: follow needs the default dialect")
+        );
+
+        // The followed table may come after its follower, and name its schema.
+        let settings = bind(
+            &Config::parse(
+                "tables:\n  tags_videos:\n    follow:\n      video_id: shop.videos\n  videos:\n    keep: 1\n",
+            )
+            .unwrap(),
+            &dump,
+        )
+        .unwrap();
+        let follow = &settings[&2].follow;
+        assert_eq!((follow.len(), follow[0].table, follow[0].key), (1, 0, 0));
+    }
+
+    #[test]
+    fn a_row_too_short_for_follow_stops_its_file() {
+        let follow = Follow {
+            column: 50,
+            encoding: Encoding::Text,
+            table: 0,
+            key: 0,
+            key_encoding: Encoding::Text,
+        };
+        let filter = RowFilter::new(std::slice::from_ref(&follow), |_| Arc::new(Keys::new()));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dump/shop@users@@0.tsv.zst");
+        let err = crate::stream::each_row(
+            &crate::stream::Source {
+                path: &path,
+                compression: crate::codec::Compression::Zstd,
+                skip: 0,
+                filter: Some(&filter),
+                rules: None,
+                key: &key(),
+                stop: &std::sync::atomic::AtomicBool::new(false),
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "shop@users@@0.tsv.zst: row 1: row has fewer than 51 fields"
         );
     }
 }

@@ -1,0 +1,5 @@
+# LF everywhere, Windows checkouts included: bash cannot run a script with
+# CRLF endings. The fixtures are checked out byte for byte, as the tests
+# compare them.
+* text=auto eol=lf
+tests/fixtures/** -text
