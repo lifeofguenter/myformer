@@ -3,10 +3,16 @@
 //! the same order, and the rows through LOAD DATA LOCAL INFILE on several
 //! connections at once. Nothing is written to disk.
 //!
+//! A table with rows to load is created without its secondary indexes and
+//! foreign keys, as loadDump's `deferTableIndexes: 'all'` does: the server
+//! builds each index once from the loaded rows, on the connection that
+//! loaded the table's last file, rather than keeping every index up to
+//! date row by row. The foreign keys follow once every table is in.
+//!
 //! `rename` loads a schema under another name: the scripts are rewritten
 //! as they are run (`sql::rename_schemas`), and the rows go to the new name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -24,7 +30,7 @@ use crate::dump::{Dump, Part, Table};
 use crate::plan::TablePlan;
 use crate::rules::{Key, RowFilter, TableRules};
 use crate::server::Server;
-use crate::sql::{quote_name, quote_string, rename_schemas, statements};
+use crate::sql::{Deferred, defer_indexes, quote_name, quote_string, rename_schemas, statements};
 use crate::stream::{self, Source};
 use crate::{Log, pool, prepare};
 
@@ -83,6 +89,15 @@ impl Names {
     fn table(&self, table: &Table) -> String {
         format!("{}.{}", self.of(&table.schema), table.name)
     }
+
+    /// The table on the server, quoted for a statement.
+    fn target(&self, table: &Table) -> String {
+        format!(
+            "{}.{}",
+            quote_name(self.of(&table.schema)),
+            quote_name(&table.name)
+        )
+    }
 }
 
 type Feed = Box<dyn FnOnce(&mut dyn Write) -> Result<()> + Send>;
@@ -135,35 +150,51 @@ pub fn run(config: &Config, key: &Key, opts: &Options, log: &Log) -> Result<()> 
         log.line(format_args!("{name}: dropped"));
     }
 
-    let mut run =
-        |name: &str, schema: Option<&str>| script(&mut admin, &dump, &names, name, schema);
-    run("@.sql", None)?;
+    let run = |conn: &mut Conn, name: &str, schema: Option<&str>| {
+        script(conn, &dump, &names, name, schema, false).map(drop)
+    };
+    run(&mut admin, "@.sql", None)?;
     for schema in dump.schemas.iter().filter(|s| s.includes_ddl) {
-        run(&format!("{}.sql", schema.basename), None)?;
+        run(&mut admin, &format!("{}.sql", schema.basename), None)?;
     }
-    for table in dump.tables.iter().filter(|t| t.includes_ddl) {
-        run(&format!("{}.sql", table.basename), Some(&table.schema))?;
+    let mut deferred: Vec<Option<Deferred>> = dump.tables.iter().map(|_| None).collect();
+    for plan in &plans {
+        let table = &dump.tables[plan.table];
+        if table.includes_ddl {
+            let defer = plan.files().any(|f| f.src.is_some());
+            let name = format!("{}.sql", table.basename);
+            deferred[plan.table] =
+                script(&mut admin, &dump, &names, &name, Some(&table.schema), defer)?;
+        }
     }
     for schema in dump.schemas.iter().filter(|s| s.includes_views_ddl) {
         for (_, base) in &schema.views {
-            run(&format!("{base}.pre.sql"), Some(&schema.name))?;
+            run(&mut admin, &format!("{base}.pre.sql"), Some(&schema.name))?;
         }
     }
 
-    load(&dump, &names, &plans, key, opts, log, &stop)?;
+    load(&dump, &names, &plans, &deferred, key, opts, log, &stop)?;
 
+    for (table, d) in dump.tables.iter().zip(&deferred) {
+        for fk in d.iter().flat_map(|d| &d.foreign_keys) {
+            admin
+                .query_drop(format!("ALTER TABLE {} ADD {fk}", names.target(table)))
+                .with_context(|| format!("{}: {fk}", names.table(table)))?;
+        }
+    }
     for table in dump.tables.iter().filter(|t| t.has_triggers) {
         run(
+            &mut admin,
             &format!("{}.triggers.sql", table.basename),
             Some(&table.schema),
         )?;
     }
     for schema in dump.schemas.iter().filter(|s| s.includes_views_ddl) {
         for (_, base) in &schema.views {
-            run(&format!("{base}.sql"), Some(&schema.name))?;
+            run(&mut admin, &format!("{base}.sql"), Some(&schema.name))?;
         }
     }
-    run("@.post.sql", None)?;
+    run(&mut admin, "@.post.sql", None)?;
 
     log.line(format_args!(
         "Done: {} tables, {:.1}s",
@@ -193,35 +224,67 @@ fn session(server: &Server, dump: &Dump) -> Result<Conn> {
     Ok(conn)
 }
 
-/// Runs one of the dump's scripts, where the dump has it.
+/// Runs one of the dump's scripts, where the dump has it. With `defer`, its
+/// CREATE TABLE goes without the secondary indexes and foreign keys, and
+/// they are what comes back.
 fn script(
     conn: &mut Conn,
     dump: &Dump,
     names: &Names,
     name: &str,
     schema: Option<&str>,
-) -> Result<()> {
+    defer: bool,
+) -> Result<Option<Deferred>> {
     if !dump.files.contains(name) {
-        return Ok(());
+        return Ok(None);
     }
     let text = fs::read_to_string(dump.path(name)).with_context(|| name.to_string())?;
     if let Some(schema) = schema {
         conn.query_drop(format!("USE {}", quote_name(names.of(schema))))?;
     }
+    let mut deferred = None;
     for stmt in statements(&text) {
         let stmt = rename_schemas(&stmt, &names.0);
-        conn.query_drop(stmt.as_ref()).with_context(|| {
+        let taken = if defer { defer_indexes(&stmt) } else { None };
+        let sql = taken.as_ref().map_or(stmt.as_ref(), |d| d.create.as_str());
+        conn.query_drop(sql).with_context(|| {
             let first = stmt.lines().next().unwrap_or_default();
             format!("{name}: {first}")
         })?;
+        deferred = deferred.or(taken);
+    }
+    Ok(deferred)
+}
+
+/// Adds the indexes `defer_indexes` took out of a table's CREATE TABLE, as
+/// util.loadDump does once the table's rows are in. Where the server runs
+/// out of room for its sort files, a batch is split in two and tried again.
+fn add_indexes(conn: &mut Conn, target: &str, deferred: &Deferred) -> Result<()> {
+    /// ER_TEMP_FILE_WRITE_FAILURE
+    const TEMP_FILE_FULL: u16 = 1878;
+    let parallel = conn.server_version() >= (8, 0, 27);
+    let mut batches: VecDeque<Vec<&str>> = deferred.index_batches(parallel).into();
+    while let Some(batch) = batches.pop_front() {
+        let adds: Vec<String> = batch.iter().map(|c| format!("ADD {c}")).collect();
+        match conn.query_drop(format!("ALTER TABLE {target} {}", adds.join(", "))) {
+            Ok(()) => {}
+            Err(mysql::Error::MySqlError(e)) if e.code == TEMP_FILE_FULL && batch.len() > 1 => {
+                let (a, b) = batch.split_at(batch.len() / 2);
+                batches.push_front(b.to_vec());
+                batches.push_front(a.to_vec());
+            }
+            Err(e) => return Err(anyhow::Error::from(e).context("adding indexes")),
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load(
     dump: &Dump,
     names: &Names,
     plans: &[TablePlan],
+    deferred: &[Option<Deferred>],
     key: &Key,
     opts: &Options,
     log: &Log,
@@ -288,6 +351,10 @@ fn load(
             rows[job.plan].fetch_add(n, Ordering::Relaxed);
             warnings[job.plan].fetch_add(warned, Ordering::Relaxed);
             if left[job.plan].fetch_sub(1, Ordering::AcqRel) == 1 {
+                if let Some(d) = &deferred[plan.table] {
+                    add_indexes(&mut w.conn, &names.target(table), d)
+                        .with_context(|| id.clone())?;
+                }
                 let n = rows[job.plan].load(Ordering::Relaxed);
                 match warnings[job.plan].load(Ordering::Relaxed) {
                     0 => log.line(format_args!("{id}: {n} rows")),

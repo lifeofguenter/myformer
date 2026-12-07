@@ -61,6 +61,12 @@ ruleset names a table or column the dump does not have.
 `util.loadDump` sets them up: the dump's time zone and character set, no
 foreign key or unique checks.
 
+A table's secondary indexes are built once its rows are in, and foreign keys
+are added once every table is, as `util.loadDump` does with
+`deferTableIndexes: 'all'`. A table's row count is logged when its indexes are
+done. A rule that turns two rows' values of a unique key into one stops the
+import at that table with `Duplicate entry`.
+
 `--rename-schema OLD=NEW` loads a schema as NEW; `--flush` then drops NEW, never
 OLD. Views, triggers, routines and events that name the schema in front of a
 dot (`shop.users`) are rewritten to the new name; names inside strings, as in
