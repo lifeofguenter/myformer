@@ -1,14 +1,43 @@
 //! `import` of the fixture dump into the test MySQL.
 //!
 //! One test per schema the imports go into: `shop`, `shop_copy` for
-//! --rename-schema, and `shop_follow` for a ruleset with `follow`.
+//! --rename-schema, `shop_follow` for a ruleset with `follow`, and
+//! `shop_unique` for one that breaks a unique key.
 
 mod common;
+
+use std::fs;
 
 use myformer::import::{self, Options};
 use myformer::server::Server;
 use myformer::{Config, Log};
+use mysql::Conn;
 use mysql::prelude::Queryable;
+
+/// A table as SHOW CREATE TABLE has it, without the AUTO_INCREMENT counter.
+fn created(conn: &mut Conn, schema: &str, table: &str) -> String {
+    let (_, create): (String, String) = conn
+        .query_first(format!("SHOW CREATE TABLE `{schema}`.`{table}`"))
+        .unwrap()
+        .unwrap();
+    without_counter(&create)
+}
+
+/// The CREATE TABLE in one of the fixture dump's table scripts.
+fn dumped(script: &str) -> String {
+    let sql = fs::read_to_string(common::fixture("dump").join(script)).unwrap();
+    let start = sql.find("CREATE TABLE").unwrap();
+    let end = start + sql[start..].find(";\n").unwrap();
+    without_counter(&sql[start..end].replace("CREATE TABLE IF NOT EXISTS", "CREATE TABLE"))
+}
+
+fn without_counter(create: &str) -> String {
+    create
+        .split(' ')
+        .filter(|w| !w.starts_with("AUTO_INCREMENT="))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn opts(server: &Server, flush: bool) -> Options {
     Options {
@@ -60,6 +89,17 @@ fn imports_the_dump_as_load_dump_would() {
          (SELECT COUNT(*) FROM shop.`odd name`), (SELECT COUNT(*) FROM shop.nothing)",
     );
     assert_eq!(counts, [text(&["4", "2000", "28001", "3", "2", "0"])]);
+    // The indexes and the foreign key come back after the rows, as the dump
+    // has them.
+    for (table, script) in [
+        ("users", "shop@users.sql"),
+        ("orders", "shop@orders.sql"),
+        ("events", "shop@events.sql"),
+        ("odd name", "shop@odd%20name.sql"),
+        ("nothing", "shop@nothing.sql"),
+    ] {
+        assert_eq!(created(&mut conn, "shop", table), dumped(script), "{table}");
+    }
 
     let users = common::rows(
         &mut conn,
@@ -215,6 +255,33 @@ fn imports_only_the_rows_that_point_at_kept_rows() {
         [text(&["15000"])]
     );
     conn.query_drop("DROP DATABASE shop_follow").unwrap();
+}
+
+#[test]
+fn a_ruleset_that_breaks_a_unique_key_stops_the_import() {
+    let Some((server, mut conn)) = common::mysql() else {
+        return;
+    };
+    conn.query_drop("DROP DATABASE IF EXISTS shop_unique")
+        .unwrap();
+    let config = Config::parse(
+        "tables:\n  users:\n    columns:\n      email:\n        Set: same@example.com\n",
+    )
+    .unwrap();
+    let err = import::run(
+        &config,
+        &common::key(),
+        &renamed(&server, false, &[("shop", "shop_unique")]),
+        &Log::discard(),
+    )
+    .unwrap_err();
+    let err = format!("{err:#}");
+    assert!(
+        err.starts_with("shop_unique.users: adding indexes: "),
+        "{err}"
+    );
+    assert!(err.contains("Duplicate entry 'same@example.com'"), "{err}");
+    conn.query_drop("DROP DATABASE shop_unique").unwrap();
 }
 
 #[test]

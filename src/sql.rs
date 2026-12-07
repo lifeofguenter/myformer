@@ -200,6 +200,152 @@ pub fn rename_schemas<'a>(stmt: &'a str, renames: &HashMap<String, String>) -> C
     Cow::Owned(out)
 }
 
+/// A CREATE TABLE without its secondary indexes and foreign keys, and
+/// those, to add once the rows are in, as util.loadDump's
+/// `deferTableIndexes: 'all'` takes them out. A key that names the
+/// AUTO_INCREMENT column stays: the server needs one from the start.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Deferred {
+    pub create: String,
+    pub regular: Vec<String>,
+    pub fulltext: Vec<String>,
+    pub spatial: Vec<String>,
+    pub foreign_keys: Vec<String>,
+    /// A generated column the server does not store.
+    pub virtual_columns: bool,
+}
+
+impl Deferred {
+    /// What each ALTER TABLE adds, as util.loadDump batches it: the indexes
+    /// together, but FULLTEXT ones one at a time, and SPATIAL ones on their
+    /// own where the server builds indexes in parallel (8.0.27 on).
+    pub fn index_batches(&self, parallel: bool) -> Vec<Vec<&str>> {
+        let mut first: Vec<&str> = self.fulltext.iter().take(1).map(String::as_str).collect();
+        let mut rest = Vec::new();
+        if !self.spatial.is_empty() {
+            let spatial = self.spatial.iter().map(String::as_str);
+            if !parallel || self.virtual_columns || !self.fulltext.is_empty() {
+                first.extend(spatial);
+            } else {
+                rest.push(spatial.collect());
+            }
+        }
+        first.extend(self.regular.iter().map(String::as_str));
+        rest.extend(self.fulltext.iter().skip(1).map(|f| vec![f.as_str()]));
+        let mut out = Vec::new();
+        if !first.is_empty() {
+            out.push(first);
+        }
+        out.extend(rest);
+        out
+    }
+}
+
+/// Takes the secondary indexes and foreign keys out of a CREATE TABLE as
+/// SHOW CREATE TABLE writes it. None for any other statement, and for one
+/// with nothing to take out.
+pub fn defer_indexes(stmt: &str) -> Option<Deferred> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum What {
+        Other,
+        Regular,
+        Fulltext,
+        Spatial,
+        ForeignKey,
+    }
+    let toks = tokens(stmt);
+    let text = |t: &Tok| &stmt[t.start..t.end];
+    let is = |t: &Tok, words: &[&str]| {
+        t.kind == Kind::Name && words.iter().any(|w| text(t).eq_ignore_ascii_case(w))
+    };
+    let sig: Vec<&Tok> = toks.iter().filter(|t| t.kind != Kind::Space).collect();
+    if sig.len() < 2 || !is(sig[0], &["CREATE"]) || !is(sig[1], &["TABLE"]) {
+        return None;
+    }
+    let mut k = sig.iter().position(|t| text(t) == "(")? + 1;
+    let mut d = Deferred::default();
+    let mut auto_increment: Option<&str> = None;
+    // Each from the comma in front of it to its end.
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 1;
+    while depth > 0 {
+        let head = *sig.get(k)?;
+        let column = head.kind == Kind::Quoted;
+        let constraint = is(head, &["CONSTRAINT"]);
+        let mut what = if is(head, &["FULLTEXT"]) {
+            What::Fulltext
+        } else if is(head, &["SPATIAL"]) {
+            What::Spatial
+        } else if is(head, &["UNIQUE", "KEY", "INDEX"]) {
+            What::Regular
+        } else {
+            What::Other
+        };
+        let mut generated = false;
+        let mut j = k;
+        loop {
+            j += 1;
+            let t = *sig.get(j)?;
+            match text(t) {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                "," if depth == 1 => break,
+                _ if constraint => {
+                    if is(t, &["FOREIGN"]) {
+                        what = What::ForeignKey;
+                    } else if what == What::Other && is(t, &["KEY", "INDEX"]) {
+                        what = What::Regular;
+                    }
+                }
+                _ if column => {
+                    if is(t, &["AUTO_INCREMENT"]) {
+                        auto_increment = Some(text(head));
+                    } else if is(t, &["AS"]) {
+                        generated = true;
+                    } else if is(t, &["STORED"]) {
+                        generated = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        d.virtual_columns |= generated;
+
+        // Up to the comma or bracket after it: the end of an executable
+        // comment (`/*!80000 INVISIBLE */`) is part of it.
+        let clause = stmt[head.start..sig[j].start].trim_end();
+        let names_auto_increment =
+            !constraint && auto_increment.is_some_and(|c| clause.contains(c));
+        let after_comma = text(sig[k - 1]) == ",";
+        if what != What::Other && !names_auto_increment && after_comma {
+            cuts.push((sig[k - 1].start, sig[j].start));
+            let to = match what {
+                What::Fulltext => &mut d.fulltext,
+                What::Spatial => &mut d.spatial,
+                What::ForeignKey => &mut d.foreign_keys,
+                _ => &mut d.regular,
+            };
+            to.push(clause.to_string());
+        }
+        k = j + 1;
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut at = 0;
+    for (start, end) in cuts {
+        d.create.push_str(&stmt[at..start]);
+        at = end;
+    }
+    d.create.push_str(&stmt[at..]);
+    Some(d)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// Whitespace, a comment, a hint, or the marks around an executable
@@ -409,5 +555,133 @@ SELECT 2;
     fn quoting() {
         assert_eq!(quote_string("a'b\\c\n\t\0"), "'a\\'b\\\\c\\n\\t\\0'");
         assert_eq!(quote_name("odd`name"), "`odd``name`");
+    }
+
+    #[test]
+    fn defers_what_load_dump_defers() {
+        let create = "CREATE TABLE IF NOT EXISTS `t` (\n  \
+            `id` int NOT NULL AUTO_INCREMENT,\n  \
+            `a` int DEFAULT NULL,\n  \
+            `b` varchar(10) DEFAULT 'x,(y',\n  \
+            `body` text,\n  \
+            `p` point NOT NULL /*!80003 SRID 0 */,\n  \
+            PRIMARY KEY (`id`),\n  \
+            UNIQUE KEY `b` (`b`),\n  \
+            KEY `a_id` (`a`,`id`),\n  \
+            KEY `a` (`a`) /*!80000 INVISIBLE */,\n  \
+            SPATIAL KEY `p` (`p`),\n  \
+            FULLTEXT KEY `body` (`body`),\n  \
+            FULLTEXT KEY `b_body` (`b`,`body`) /*!50100 WITH PARSER `ngram` */ ,\n  \
+            CONSTRAINT `one_a` UNIQUE KEY (`a`, `b`),\n  \
+            CONSTRAINT `fk_a` FOREIGN KEY (`a`) REFERENCES `u` (`id`) ON DELETE CASCADE,\n  \
+            CONSTRAINT `positive` CHECK ((`a` > 0))\n\
+            ) ENGINE=InnoDB /*!50100 PARTITION BY HASH (`id`) PARTITIONS 2 */";
+        let d = defer_indexes(create).unwrap();
+        assert_eq!(
+            d.create,
+            "CREATE TABLE IF NOT EXISTS `t` (\n  \
+             `id` int NOT NULL AUTO_INCREMENT,\n  \
+             `a` int DEFAULT NULL,\n  \
+             `b` varchar(10) DEFAULT 'x,(y',\n  \
+             `body` text,\n  \
+             `p` point NOT NULL /*!80003 SRID 0 */,\n  \
+             PRIMARY KEY (`id`),\n  \
+             KEY `a_id` (`a`,`id`),\n  \
+             CONSTRAINT `positive` CHECK ((`a` > 0))\n\
+             ) ENGINE=InnoDB /*!50100 PARTITION BY HASH (`id`) PARTITIONS 2 */"
+        );
+        assert_eq!(
+            d.regular,
+            [
+                "UNIQUE KEY `b` (`b`)",
+                "KEY `a` (`a`) /*!80000 INVISIBLE */",
+                "CONSTRAINT `one_a` UNIQUE KEY (`a`, `b`)"
+            ]
+        );
+        assert_eq!(d.spatial, ["SPATIAL KEY `p` (`p`)"]);
+        assert_eq!(
+            d.fulltext,
+            [
+                "FULLTEXT KEY `body` (`body`)",
+                "FULLTEXT KEY `b_body` (`b`,`body`) /*!50100 WITH PARSER `ngram` */"
+            ]
+        );
+        assert_eq!(
+            d.foreign_keys,
+            ["CONSTRAINT `fk_a` FOREIGN KEY (`a`) REFERENCES `u` (`id`) ON DELETE CASCADE"]
+        );
+        assert!(!d.virtual_columns);
+
+        let virt = defer_indexes(
+            "CREATE TABLE `v` (`a` int, `b` int GENERATED ALWAYS AS ((`a` + 1)) VIRTUAL, KEY `b` (`b`))",
+        )
+        .unwrap();
+        assert_eq!(
+            virt.create,
+            "CREATE TABLE `v` (`a` int, `b` int GENERATED ALWAYS AS ((`a` + 1)) VIRTUAL)"
+        );
+        assert!(virt.virtual_columns);
+        let stored = defer_indexes(
+            "CREATE TABLE `s` (`a` int, `b` int GENERATED ALWAYS AS ((`a` + 1)) STORED, KEY `b` (`b`))",
+        )
+        .unwrap();
+        assert!(!stored.virtual_columns);
+    }
+
+    #[test]
+    fn leaves_what_has_nothing_to_defer() {
+        for stmt in [
+            "CREATE TABLE `t` (`id` int NOT NULL, PRIMARY KEY (`id`))",
+            "CREATE TABLE `t` (`id` int NOT NULL AUTO_INCREMENT, KEY `id` (`id`))",
+            "CREATE TABLE `t` (`id` int, CONSTRAINT `c` CHECK ((`id` > 0)))",
+            "CREATE VIEW `v` AS SELECT 1",
+            "INSERT INTO t VALUES (1)",
+            "CREATE TABLE `t` (`id` int",
+            "CREATE TABLE `t`",
+        ] {
+            assert_eq!(defer_indexes(stmt), None, "{stmt}");
+        }
+    }
+
+    #[test]
+    fn batches_as_load_dump_does() {
+        let d = Deferred {
+            regular: vec!["KEY a".into(), "KEY b".into()],
+            fulltext: vec!["FULLTEXT f1".into(), "FULLTEXT f2".into()],
+            spatial: vec!["SPATIAL s".into()],
+            ..Deferred::default()
+        };
+        assert_eq!(
+            d.index_batches(true),
+            [
+                vec!["FULLTEXT f1", "SPATIAL s", "KEY a", "KEY b"],
+                vec!["FULLTEXT f2"]
+            ]
+        );
+        let spatial = Deferred {
+            regular: vec!["KEY a".into()],
+            spatial: vec!["SPATIAL s".into()],
+            ..Deferred::default()
+        };
+        assert_eq!(
+            spatial.index_batches(true),
+            [vec!["KEY a"], vec!["SPATIAL s"]]
+        );
+        assert_eq!(spatial.index_batches(false), [vec!["SPATIAL s", "KEY a"]]);
+        let virt = Deferred {
+            virtual_columns: true,
+            ..spatial
+        };
+        assert_eq!(virt.index_batches(true), [vec!["SPATIAL s", "KEY a"]]);
+        let only_spatial = Deferred {
+            spatial: vec!["SPATIAL s".into()],
+            ..Deferred::default()
+        };
+        assert_eq!(only_spatial.index_batches(true), [vec!["SPATIAL s"]]);
+        let fks_only = Deferred {
+            foreign_keys: vec!["CONSTRAINT x FOREIGN KEY".into()],
+            ..Deferred::default()
+        };
+        assert!(fks_only.index_batches(true).is_empty());
     }
 }
