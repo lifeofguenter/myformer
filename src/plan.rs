@@ -4,8 +4,12 @@
 //! the newest rows are at the end of the last chunk. `keep` counts rows from
 //! the last chunk backwards until it has enough: only the chunks it keeps
 //! are ever read.
+//!
+//! `follow` reads the keys of the rows a followed table keeps into memory,
+//! once per followed table, and every row of the following table is checked
+//! against them on its way out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -14,7 +18,7 @@ use anyhow::{Context, Result};
 use crate::codec;
 use crate::dump::{Dump, Table};
 use crate::pool;
-use crate::rules::{TableRules, TableSettings};
+use crate::rules::{Follow, Keys, RowFilter, TableRules, TableSettings};
 use crate::tsv;
 
 #[derive(Debug)]
@@ -22,6 +26,8 @@ pub struct TablePlan {
     /// Index into `dump.tables`.
     pub table: usize,
     pub rules: Option<Arc<TableRules>>,
+    /// Leaves out the rows that point at rows a followed table does not keep.
+    pub filter: Option<Arc<RowFilter>>,
     /// Rows are cut or rewritten: the dump's numbers for it no longer hold.
     pub changed: bool,
     /// Rows in the dump, where known.
@@ -57,7 +63,7 @@ impl TablePlan {
 }
 
 /// Plans every table of the dump. Tables with `keep` are counted in
-/// parallel.
+/// parallel, then the keys of the tables others follow are read.
 pub fn plan(
     dump: &Dump,
     settings: &HashMap<usize, TableSettings>,
@@ -66,8 +72,12 @@ pub fn plan(
 ) -> Result<Vec<TablePlan>> {
     let mut plans: Vec<Option<TablePlan>> = (0..dump.tables.len()).map(|_| None).collect();
     let mut cuts = Vec::new();
+    let mut following: Vec<(usize, &[Follow])> = Vec::new();
     for (i, table) in dump.tables.iter().enumerate() {
         let s = settings.get(&i);
+        if let Some(s) = s.filter(|s| !s.follow.is_empty()) {
+            following.push((i, &s.follow));
+        }
         let rules = s.and_then(|s| s.rules.clone());
         let keep = s.and_then(|s| s.keep);
         let rows_before = dump.rows_of(table);
@@ -96,7 +106,59 @@ pub fn plan(
     for (i, p) in counted {
         plans[i] = Some(p);
     }
-    Ok(plans.into_iter().map(|p| p.expect("planned")).collect())
+    let mut plans: Vec<TablePlan> = plans.into_iter().map(|p| p.expect("planned")).collect();
+
+    // Each followed table once, whoever follows it.
+    let mut seen = HashSet::new();
+    let followed: Vec<&Follow> = following
+        .iter()
+        .flat_map(|(_, f)| f.iter())
+        .filter(|f| seen.insert((f.table, f.key)))
+        .collect();
+    let read = pool::run(
+        followed,
+        threads,
+        stop,
+        || Ok(()),
+        |_, f| {
+            let table = &dump.tables[f.table];
+            kept_keys(dump, &plans[f.table], f)
+                .with_context(|| table.id())
+                .map(|keys| ((f.table, f.key), Arc::new(keys)))
+        },
+    )?;
+    let keys: HashMap<(usize, usize), Arc<Keys>> = read.into_iter().collect();
+    for (i, follow) in following {
+        let filter = RowFilter::new(follow, |f| keys[&(f.table, f.key)].clone());
+        plans[i].filter = Some(Arc::new(filter));
+        plans[i].changed = true;
+    }
+    Ok(plans)
+}
+
+/// The keys of the rows `plan` keeps of the table `follow` points at.
+fn kept_keys(dump: &Dump, plan: &TablePlan, follow: &Follow) -> Result<Keys> {
+    let table = &dump.tables[plan.table];
+    let mut keys = Keys::new();
+    for file in plan.files() {
+        let Some(src) = &file.src else {
+            continue;
+        };
+        let mut r =
+            codec::reader(&dump.path(src), table.compression).with_context(|| src.clone())?;
+        tsv::skip_lines(&mut r, file.skip).with_context(|| src.clone())?;
+        let mut failure = None;
+        let result = tsv::for_each_line(&mut r, |row| {
+            follow.add_key(row, &mut keys).map_err(|e| {
+                failure = Some(e);
+                std::io::Error::other("key")
+            })
+        });
+        if let Err(e) = result {
+            return Err(failure.unwrap_or_else(|| e.into()).context(src.clone()));
+        }
+    }
+    Ok(keys)
 }
 
 fn whole(
@@ -127,6 +189,7 @@ fn whole(
         table: i,
         changed: rules.is_some(),
         rules,
+        filter: None,
         rows_before,
         parts,
     }
@@ -203,6 +266,7 @@ fn cut(
         table: i,
         changed: cut_any || rules.is_some(),
         rules,
+        filter: None,
         rows_before,
         parts,
     })
@@ -304,5 +368,54 @@ mod tests {
 
         // As many rows as there are: nothing to do.
         assert!(!by_name(&dump, &plans, "users").changed);
+    }
+
+    #[test]
+    fn follow_keeps_the_rows_that_point_at_kept_rows() {
+        let (dump, plans) =
+            plans("tables:\n  users:\n    keep: 2\n  orders:\n    follow:\n      user_id: users\n");
+        let orders = by_name(&dump, &plans, "orders");
+        assert!(orders.changed);
+        assert_eq!(orders.rows_before, Some(30000));
+        let files: Vec<&FilePlan> = orders.files().collect();
+        assert_eq!(files.len(), 20, "every chunk is read");
+        assert!(files.iter().all(|f| f.skip == 0 && f.src.is_some()));
+
+        let table = &dump.tables[orders.table];
+        let (key, stop) = (
+            crate::rules::Key::from_secret(b"test"),
+            AtomicBool::new(false),
+        );
+        let mut per_user: HashMap<String, u64> = HashMap::new();
+        for file in files {
+            let path = dump.path(file.src.as_deref().unwrap());
+            crate::stream::each_row(
+                &crate::stream::Source {
+                    path: &path,
+                    compression: table.compression,
+                    skip: file.skip,
+                    filter: orders.filter.as_deref(),
+                    rules: None,
+                    key: &key,
+                    stop: &stop,
+                },
+                |row| {
+                    let user = String::from_utf8_lossy(row)
+                        .split('\t')
+                        .nth(1)
+                        .unwrap()
+                        .to_string();
+                    *per_user.entry(user).or_default() += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        // users keeps 3 and 4; orders go to users 1 to 4 in turn.
+        assert_eq!(
+            per_user,
+            HashMap::from([("3".to_string(), 7500), ("4".to_string(), 7500)])
+        );
+        assert!(by_name(&dump, &plans, "users").filter.is_none());
     }
 }

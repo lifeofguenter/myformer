@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 
 use crate::codec::{self, Compression};
-use crate::rules::{Key, RowEditor, TableRules};
+use crate::rules::{Key, RowEditor, RowFilter, TableRules};
 use crate::tsv;
 
 /// How often a long file checks whether to stop, in rows.
@@ -17,12 +17,14 @@ pub struct Source<'a> {
     pub path: &'a Path,
     pub compression: Compression,
     pub skip: u64,
+    pub filter: Option<&'a RowFilter>,
     pub rules: Option<&'a TableRules>,
     pub key: &'a Key,
     pub stop: &'a AtomicBool,
 }
 
-/// Calls `row` with every row written, without its newline.
+/// Calls `row` with every row written, without its newline: those the filter
+/// keeps, through the rules.
 pub fn each_row(src: &Source<'_>, mut row: impl FnMut(&[u8]) -> io::Result<()>) -> Result<()> {
     let name = src
         .path
@@ -38,6 +40,16 @@ pub fn each_row(src: &Source<'_>, mut row: impl FnMut(&[u8]) -> io::Result<()>) 
         n += 1;
         if n.is_multiple_of(CHECK_EVERY) && src.stop.load(Ordering::Relaxed) {
             return Err(io::Error::other("stopped"));
+        }
+        if let Some(filter) = src.filter {
+            match filter.keeps(line) {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(e) => {
+                    failure = Some(e.context(format!("row {n}")));
+                    return Err(io::Error::other("follow failed"));
+                }
+            }
         }
         match &mut editor {
             None => row(line),

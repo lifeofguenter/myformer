@@ -1,5 +1,5 @@
-//! The YAML ruleset: per table, how many rows to keep and what to put in
-//! place of each column's values.
+//! The YAML ruleset: per table, which rows to keep and what to put in place
+//! of each column's values.
 //!
 //! ```yaml
 //! tables:
@@ -12,6 +12,9 @@
 //!         - Condition:
 //!             Contains: "@"
 //!           Set: "[redacted]"
+//!   logins:
+//!     follow:
+//!       user_id: users         # only the rows of the users kept
 //! ```
 
 use std::fs;
@@ -33,6 +36,9 @@ pub struct TableConfig {
     pub schema: Option<String>,
     pub table: String,
     pub keep: Option<u64>,
+    /// A column and the table it points at, as written: only rows that point
+    /// at a row that table keeps stay.
+    pub follow: Vec<(String, String)>,
     pub columns: Vec<ColumnConfig>,
 }
 
@@ -80,6 +86,7 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawTable {
     keep: Option<u64>,
+    follow: Option<Mapping>,
     #[serde(default)]
     columns: Mapping,
 }
@@ -153,6 +160,7 @@ fn parse_table(key: &str, value: Value) -> Result<TableConfig> {
     let raw: RawTable = if value.is_null() {
         RawTable {
             keep: None,
+            follow: None,
             columns: Mapping::new(),
         }
     } else {
@@ -165,6 +173,23 @@ fn parse_table(key: &str, value: Value) -> Result<TableConfig> {
     if table.is_empty() || schema.as_deref() == Some("") {
         bail!("not a table: {key}");
     }
+    let mut follow = Vec::new();
+    if let Some(mapping) = raw.follow {
+        if raw.keep.is_some() {
+            bail!("keep and follow do not go together");
+        }
+        if mapping.is_empty() {
+            bail!("follow needs a column and the table it points at");
+        }
+        for (column, target) in mapping {
+            let column = key_name(&column)?;
+            let target = match target {
+                Value::String(t) if !t.is_empty() => t,
+                _ => bail!("follow.{column}: needs the table it points at"),
+            };
+            follow.push((column, target));
+        }
+    }
     let mut columns = Vec::new();
     for (name, value) in raw.columns {
         let name = key_name(&name)?;
@@ -176,6 +201,7 @@ fn parse_table(key: &str, value: Value) -> Result<TableConfig> {
         schema,
         table,
         keep: raw.keep,
+        follow,
         columns,
     })
 }
@@ -268,11 +294,15 @@ tables:
   shop.logs:
     keep: 10
   shop.plain:
+  orders:
+    follow:
+      user_id: users
+      shop_id: shop.shops
 "#,
         )
         .unwrap();
 
-        assert_eq!(config.tables.len(), 3);
+        assert_eq!(config.tables.len(), 4);
         let users = &config.tables[0];
         assert_eq!(
             (users.schema.as_deref(), users.table.as_str()),
@@ -308,7 +338,15 @@ tables:
             (Some("shop"), "logs")
         );
         assert_eq!(logs.keep, Some(10));
+        assert!(logs.follow.is_empty());
         assert!(config.tables[2].columns.is_empty());
+        assert_eq!(
+            config.tables[3].follow,
+            vec![
+                ("user_id".to_string(), "users".to_string()),
+                ("shop_id".to_string(), "shop.shops".to_string()),
+            ]
+        );
     }
 
     fn error(yaml: &str) -> String {
@@ -341,6 +379,15 @@ tables:
         assert!(error("tables:\n  t:\n    columns:\n      c: x\n").contains("a list of rules"));
         assert!(error("tables:\n  t:\n    columns:\n      c: []\n").contains("a list of rules"));
         assert!(error("tables:\n  t:\n    kept: 1\n").contains("unknown field `kept`"));
+        assert!(
+            error("tables:\n  t:\n    keep: 1\n    follow:\n      a: b\n")
+                .contains("keep and follow do not go together")
+        );
+        assert!(error("tables:\n  t:\n    follow: {}\n").contains("follow needs a column"));
+        assert!(
+            error("tables:\n  t:\n    follow:\n      a: [b]\n")
+                .contains("follow.a: needs the table it points at")
+        );
         assert!(error("table:\n  t: {}\n").contains("unknown field `table`"));
         assert!(error("tables:\n  .t: {}\n").contains("not a table"));
         assert!(error(

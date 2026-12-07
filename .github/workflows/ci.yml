@@ -1,9 +1,11 @@
 name: ci
 
 # Lint, then the tests with coverage against a MySQL service and the check
-# that util.loadDump loads a transformed dump, then the image, with a check
-# of what the binary loads. A tag v1.2.3 publishes the image to ghcr.io
-# (1.2.3, 1 and latest) and the binary with its .sha256 as a release.
+# that util.loadDump loads a transformed dump, then the image for amd64 and
+# arm64 with the Linux binaries copied out of it, and the macOS and Windows
+# binaries, each with a check of what it loads. A tag v1.2.3 publishes the
+# image to ghcr.io (1.2.3, 1 and latest, for both architectures) and every
+# binary with its .sha256 as a release.
 
 on:
   push:
@@ -136,16 +138,29 @@ jobs:
           path: coverage.json
           if-no-files-found: warn
 
-  build:
-    runs-on: ubuntu-latest
+  # Linux: the image on each architecture's own runner, and the binary
+  # copied out of it. A tag pushes each image as <version>-<arch>; the
+  # release job joins them under the release's tags.
+  image:
+    name: image (linux-${{ matrix.arch }})
     needs: [test]
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write
+      contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - name: version
+      - &version
+        name: version
         id: version
+        shell: bash
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
@@ -160,18 +175,12 @@ jobs:
         run: |
           set -eu
           make binary
-          # glibc and libgcc only: what every Debian host and the image have.
-          # Anything else a dependency pulled in (OpenSSL, say) would not
-          # load there. Without readelf the check would pass on nothing.
-          command -v readelf > /dev/null
-          extra="$(readelf -d bin/myformer-linux-amd64 \
-            | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' \
-            | grep -vxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2' || true)"
-          if [ -n "$extra" ]; then
-            echo "::error::bin/myformer-linux-amd64 needs $(echo $extra), which a Debian host does not have" >&2
-            exit 1
-          fi
-          bin/myformer-linux-amd64 version
+          scripts/check-binary.sh bin/myformer-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-linux-${{ matrix.arch }}
+          path: bin/myformer-linux-${{ matrix.arch }}
+          if-no-files-found: error
       - name: publish
         if: steps.version.outputs.version != ''
         env:
@@ -181,4 +190,90 @@ jobs:
           set -eu
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           make publish
-          scripts/release.sh "$GITHUB_REF_NAME"
+
+  # macOS and Windows: built and tested on their own runners. Their tests
+  # are the ones that need no MySQL, which runs as a service on Linux only.
+  binary:
+    name: binary (${{ matrix.os }}-${{ matrix.arch }})
+    needs: [lint]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+          - os: windows
+            arch: amd64
+            runner: windows-latest
+            ext: .exe
+            # The C runtime linked in: nothing to install beside the binary.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: -D warnings ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v7
+      - *version
+      - *rust
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ matrix.os }}-${{ matrix.arch }}-
+      - name: test
+        run: cargo test --locked -q --lib --bins --test transform --test cli
+        env:
+          MYFORMER_VERSION: ${{ steps.version.outputs.version }}
+      - name: build
+        env:
+          MYFORMER_VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BIN: bin/myformer-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}
+        run: |
+          set -eu
+          cargo build --release --locked -q --bin myformer
+          mkdir -p bin
+          cp "target/release/myformer${{ matrix.ext }}" "$BIN"
+          scripts/check-binary.sh "$BIN"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.os }}-${{ matrix.arch }}
+          path: bin/myformer-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}
+          if-no-files-found: error
+
+  # A tag: both architectures' images under the release's tags, and every
+  # binary with its .sha256 as the release.
+  release:
+    if: github.ref_type == 'tag'
+    needs: [image, binary]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - *version
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: binary-*
+          path: bin
+          merge-multiple: true
+      - name: image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          make manifest
+      - name: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/release.sh "$GITHUB_REF_NAME"

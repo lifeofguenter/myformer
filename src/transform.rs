@@ -149,7 +149,7 @@ fn write_file(
         let w = DataWriter::create(&dst, table.compression, opts.zstd_level)?;
         return Ok(Some(w.finish()?));
     };
-    if plan.rules.is_none() && file.skip == 0 {
+    if plan.rules.is_none() && plan.filter.is_none() && file.skip == 0 {
         fs::copy(dump.path(src), &dst).with_context(|| src.clone())?;
         let idx = format!("{src}.idx");
         if dump.files.contains(&idx) {
@@ -176,6 +176,7 @@ fn write_file(
             path: &path,
             compression: table.compression,
             skip: file.skip,
+            filter: plan.filter.as_deref(),
             rules: plan.rules.as_deref(),
             key,
             stop,

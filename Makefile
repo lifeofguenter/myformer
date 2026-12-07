@@ -32,6 +32,11 @@ else
 	DOCKER_TAG	?= dev-$(GIT_COMMIT)
 endif
 
+# The architecture this machine builds the image for, as the image tags and
+# the release binaries name it.
+ARCH ?= $(shell uname -m | sed -e 's/^x86_64$$/amd64/' -e 's/^aarch64$$/arm64/')
+ARCHES := amd64 arm64
+
 
 .PHONY: all
 all:
@@ -162,25 +167,35 @@ docker-build:
 		.
 
 
-# A release is also its major version and latest.
+# This architecture's image, as <tag>-<arch>. Each architecture is built
+# and pushed on a machine of its own; `manifest` joins them.
 .PHONY: publish
 publish:
 	$(info )
-	$(info 🐳🚀 $(bold)Publishing: $(DOCKER_REPO):$(DOCKER_TAG)$(sgr0) 🐳🚀)
+	$(info 🐳🚀 $(bold)Publishing: $(DOCKER_REPO):$(DOCKER_TAG)-$(ARCH)$(sgr0) 🐳🚀)
 	$(info )
-	docker push '$(DOCKER_REPO):$(DOCKER_TAG)'
-ifdef VERSION
-	for tag in '$(firstword $(subst ., ,$(VERSION)))' latest; do \
-		docker tag '$(DOCKER_REPO):$(DOCKER_TAG)' "$(DOCKER_REPO):$${tag}" \
-			&& docker push "$(DOCKER_REPO):$${tag}" || exit 1; \
-	done
-endif
+	docker tag '$(DOCKER_REPO):$(DOCKER_TAG)' '$(DOCKER_REPO):$(DOCKER_TAG)-$(ARCH)'
+	docker push '$(DOCKER_REPO):$(DOCKER_TAG)-$(ARCH)'
 
 
-# The binary a release carries, out of the image just built.
+# Every architecture's image under one name, which a pull resolves to the
+# puller's: the tag, and for a release also its major version and latest.
+.PHONY: manifest
+manifest:
+	$(info )
+	$(info 🐳🚀 $(bold)Publishing: $(DOCKER_REPO):$(DOCKER_TAG) ($(ARCHES))$(sgr0) 🐳🚀)
+	$(info )
+	docker buildx imagetools create \
+		-t '$(DOCKER_REPO):$(DOCKER_TAG)' \
+		$(if $(VERSION),-t '$(DOCKER_REPO):$(firstword $(subst ., ,$(VERSION)))' -t '$(DOCKER_REPO):latest') \
+		$(foreach arch,$(ARCHES),'$(DOCKER_REPO):$(DOCKER_TAG)-$(arch)')
+
+
+# The Linux binary a release carries for this architecture, out of the
+# image just built.
 .PHONY: binary
 binary:
 	mkdir -p bin
 	id="$$(docker create '$(DOCKER_REPO):$(DOCKER_TAG)')" \
-		&& docker cp "$$id:/myformer" bin/myformer-linux-amd64; \
+		&& docker cp "$$id:/myformer" bin/myformer-linux-$(ARCH); \
 		rc=$$?; docker rm "$$id" > /dev/null; exit $$rc

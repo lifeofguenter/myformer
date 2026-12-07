@@ -145,6 +145,44 @@ fn writes_a_dump_with_the_rules_applied() {
 }
 
 #[test]
+fn follow_keeps_the_rows_that_point_at_kept_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("out");
+    let config = Config::parse(
+        "tables:\n  users:\n    keep: 2\n  orders:\n    follow:\n      user_id: users\n",
+    )
+    .unwrap();
+    run(&config, &out).unwrap();
+
+    let dump = Dump::open(&out).unwrap();
+    let orders = dump.tables.iter().find(|t| t.name == "orders").unwrap();
+    assert_eq!(
+        orders.parts[0].files.len(),
+        20,
+        "every chunk keeps its file"
+    );
+    let kept: Vec<String> = orders.parts[0]
+        .files
+        .iter()
+        .flat_map(|f| rows(&out, f))
+        .collect();
+    assert_eq!(kept.len(), 15000);
+    assert!(
+        kept.iter()
+            .all(|r| matches!(r.split('\t').nth(1), Some("3" | "4")))
+    );
+    let users: Vec<String> = rows(&out, "shop@users@@0.tsv.zst")
+        .iter()
+        .map(|r| r.split('\t').next().unwrap().to_string())
+        .collect();
+    assert_eq!(users, ["3", "4"]);
+
+    let done: Value = serde_json::from_slice(&fs::read(out.join("@.done.json")).unwrap()).unwrap();
+    assert_eq!(done["tableRows"]["shop"]["orders"], 15000);
+    assert_eq!(done["tableRows"]["shop"]["users"], 2);
+}
+
+#[test]
 fn the_same_key_gives_the_same_dump() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));

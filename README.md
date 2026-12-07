@@ -12,17 +12,27 @@ Anonymises and cuts MySQL Shell dumps (`util.dumpInstance`, `util.dumpSchemas`,
 - `transform` writes a new dump that `util.loadDump` loads.
 - `import` loads the dump straight into a server, with the same rules applied.
 
-Both read the dump file by file and row by row: memory stays flat whatever the
-size of the dump.
+Both work on several of the dump's data files at once (`--threads`, one per
+CPU by default) and read each row by row: memory stays flat whatever the size
+of the dump.
 
 ## Install
 
 ```sh
-docker pull ghcr.io/lifeofguenter/myformer:1
+docker pull ghcr.io/lifeofguenter/myformer:1    # amd64 and arm64
 ```
 
-or the `myformer-linux-amd64` binary from a release (glibc, built on Debian 13;
-check it against the `.sha256` beside it), or `cargo build --release`.
+or a binary from a release, checked against the `.sha256` beside it, or
+`cargo build --release`:
+
+| Binary                                         |                           |
+| ---------------------------------------------- | ------------------------- |
+| `myformer-linux-amd64`, `myformer-linux-arm64` | glibc, built on Debian 13 |
+| `myformer-darwin-arm64`                        | macOS on Apple silicon    |
+| `myformer-windows-amd64.exe`                   | Windows                   |
+
+macOS refuses an unsigned binary a browser downloaded until
+`xattr -d com.apple.quarantine myformer-darwin-arm64`.
 
 ## Usage
 
@@ -89,6 +99,9 @@ tables:
     columns:
       note:
         Set: order note
+  order_items:
+    follow:
+      order_id: orders        # only the items of the orders kept
 ```
 
 | Rule                 | New value                                                   |
@@ -107,13 +120,19 @@ original value with the same new one everywhere in the dump, so joins on those
 columns still match.
 
 `keep: <n>` keeps the `n` rows with the highest primary key: mysqlsh dumps rows
-in primary key order. Rows of other tables that point at a dropped row stay;
-their references dangle.
+in primary key order. Rows of other tables that point at a dropped row stay,
+and their references dangle, unless those tables follow it.
+
+`follow` keeps the rows whose column is NULL or holds the primary key of a row
+the other table keeps. That table needs `keep` and a primary key of one
+column, and the table that follows it cannot have a `keep` of its own. The
+kept keys are held in memory, and every row of the following table is read.
 
 ## Releases
 
-A tag `v1.2.3` is released once CI passes on it: the binary and its `.sha256`
-go to a GitHub release, and the image is tagged `1.2.3`, `1` and `latest`.
+A tag `v1.2.3` is released once CI passes on it: the binaries and their
+`.sha256` go to a GitHub release, and the image, for amd64 and arm64, is tagged
+`1.2.3`, `1` and `latest`.
 `myformer version` names the release; a build outside one says `dev`.
 
 ## Development
