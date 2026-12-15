@@ -1,8 +1,8 @@
 //! `import` of the fixture dump into the test MySQL.
 //!
 //! One test per schema the imports go into: `shop`, `shop_copy` for
-//! --rename-schema, `shop_follow` for a ruleset with `follow`, and
-//! `shop_unique` for one that breaks a unique key.
+//! --rename-schema, `shop_follow` for a ruleset with `follow`, `shop_also`
+//! for one with `also`, and `shop_unique` for one that breaks a unique key.
 
 mod common;
 
@@ -255,6 +255,45 @@ fn imports_only_the_rows_that_point_at_kept_rows() {
         [text(&["15000"])]
     );
     conn.query_drop("DROP DATABASE shop_follow").unwrap();
+}
+
+#[test]
+fn imports_the_rows_kept_rows_point_at() {
+    let Some((server, mut conn)) = common::mysql() else {
+        return;
+    };
+    conn.query_drop("DROP DATABASE IF EXISTS shop_also")
+        .unwrap();
+    // The newest two orders are users 4's and 1's.
+    let config = Config::parse(
+        "tables:\n  orders:\n    keep: 2\n  users:\n    keep: 1\n    also:\n      orders: user_id\n",
+    )
+    .unwrap();
+    import::run(
+        &config,
+        &common::key(),
+        &renamed(&server, false, &[("shop", "shop_also")]),
+        &Log::discard(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        common::rows(
+            &mut conn,
+            "SELECT GROUP_CONCAT(id ORDER BY id) FROM shop_also.users"
+        ),
+        [text(&["1,4"])]
+    );
+    // The foreign key, added once the rows are in, holds.
+    assert_eq!(
+        common::rows(
+            &mut conn,
+            "SELECT o.id, u.id FROM shop_also.orders o \
+             JOIN shop_also.users u ON u.id = o.user_id ORDER BY o.id",
+        ),
+        [text(&["29999", "4"]), text(&["30000", "1"])]
+    );
+    conn.query_drop("DROP DATABASE shop_also").unwrap();
 }
 
 #[test]

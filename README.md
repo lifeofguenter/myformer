@@ -108,6 +108,10 @@ tables:
   order_items:
     follow:
       order_id: orders        # only the items of the orders kept
+  products:
+    keep: 1000
+    also:
+      order_items: product_id # and the products of the items kept
 ```
 
 | Rule                 | New value                                                   |
@@ -130,9 +134,19 @@ in primary key order. Rows of other tables that point at a dropped row stay,
 and their references dangle, unless those tables follow it.
 
 `follow` keeps the rows whose column is NULL or holds the primary key of a row
-the other table keeps. That table needs `keep` and a primary key of one
-column, and the table that follows it cannot have a `keep` of its own. The
-kept keys are held in memory, and every row of the following table is read.
+the other table keeps. That table needs a primary key of one column; without a
+`keep` of its own, only the rows that point at none of its rows go. The table
+that follows cannot have a `keep` of its own. The kept keys are held in memory,
+and every row of the following table is read.
+
+`also` keeps, beside the newest rows, those that a row another table keeps
+points at with the column named, one column or a list. The table needs `keep`
+and a primary key of one column. The values are held in memory, and the rows
+`keep` leaves out are read.
+
+A table's rows are settled before `follow` or `also` reads them, so they
+chain: above, the orders kept, then their items, then the items' products.
+Tables that wait for each other in a circle are refused.
 
 ## Releases
 

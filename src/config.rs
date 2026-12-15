@@ -15,6 +15,10 @@
 //!   logins:
 //!     follow:
 //!       user_id: users         # only the rows of the users kept
+//!   orders:
+//!     keep: 1000
+//!     also:
+//!       refunds: order_id      # and the orders of the refunds kept
 //! ```
 
 use std::fs;
@@ -39,6 +43,10 @@ pub struct TableConfig {
     /// A column and the table it points at, as written: only rows that point
     /// at a row that table keeps stay.
     pub follow: Vec<(String, String)>,
+    /// A table, as written, and its column that points at this table's
+    /// primary key: beside the rows `keep` keeps, those that a row the other
+    /// table keeps points at stay.
+    pub also: Vec<(String, String)>,
     pub columns: Vec<ColumnConfig>,
 }
 
@@ -87,6 +95,7 @@ struct RawConfig {
 struct RawTable {
     keep: Option<u64>,
     follow: Option<Mapping>,
+    also: Option<Mapping>,
     #[serde(default)]
     columns: Mapping,
 }
@@ -161,6 +170,7 @@ fn parse_table(key: &str, value: Value) -> Result<TableConfig> {
         RawTable {
             keep: None,
             follow: None,
+            also: None,
             columns: Mapping::new(),
         }
     } else {
@@ -190,6 +200,29 @@ fn parse_table(key: &str, value: Value) -> Result<TableConfig> {
             follow.push((column, target));
         }
     }
+    let mut also = Vec::new();
+    if let Some(mapping) = raw.also {
+        if raw.keep.is_none() {
+            bail!("also needs keep: without it every row stays");
+        }
+        if mapping.is_empty() {
+            bail!("also needs a table and its column that points here");
+        }
+        for (source, columns) in mapping {
+            let source = key_name(&source)?;
+            let columns = match columns {
+                Value::String(c) => vec![Value::String(c)],
+                Value::Sequence(cs) if !cs.is_empty() => cs,
+                _ => bail!("also.{source}: needs its column that points here"),
+            };
+            for column in columns {
+                match column {
+                    Value::String(c) if !c.is_empty() => also.push((source.clone(), c)),
+                    _ => bail!("also.{source}: needs its column that points here"),
+                }
+            }
+        }
+    }
     let mut columns = Vec::new();
     for (name, value) in raw.columns {
         let name = key_name(&name)?;
@@ -202,6 +235,7 @@ fn parse_table(key: &str, value: Value) -> Result<TableConfig> {
         table,
         keep: raw.keep,
         follow,
+        also,
         columns,
     })
 }
@@ -298,11 +332,16 @@ tables:
     follow:
       user_id: users
       shop_id: shop.shops
+  shops:
+    keep: 5
+    also:
+      orders: shop_id
+      shop.moves: [from_id, to_id]
 "#,
         )
         .unwrap();
 
-        assert_eq!(config.tables.len(), 4);
+        assert_eq!(config.tables.len(), 5);
         let users = &config.tables[0];
         assert_eq!(
             (users.schema.as_deref(), users.table.as_str()),
@@ -347,6 +386,15 @@ tables:
                 ("shop_id".to_string(), "shop.shops".to_string()),
             ]
         );
+        assert!(config.tables[3].also.is_empty());
+        assert_eq!(
+            config.tables[4].also,
+            vec![
+                ("orders".to_string(), "shop_id".to_string()),
+                ("shop.moves".to_string(), "from_id".to_string()),
+                ("shop.moves".to_string(), "to_id".to_string()),
+            ]
+        );
     }
 
     fn error(yaml: &str) -> String {
@@ -388,6 +436,20 @@ tables:
             error("tables:\n  t:\n    follow:\n      a: [b]\n")
                 .contains("follow.a: needs the table it points at")
         );
+        assert!(error("tables:\n  t:\n    also:\n      a: b\n").contains("also needs keep"));
+        assert!(
+            error("tables:\n  t:\n    keep: 1\n    also: {}\n")
+                .contains("also needs a table and its column")
+        );
+        for columns in ["[]", "~", "''", "[a, '']", "{b: c}"] {
+            assert!(
+                error(&format!(
+                    "tables:\n  t:\n    keep: 1\n    also:\n      a: {columns}\n"
+                ))
+                .contains("also.a: needs its column that points here"),
+                "{columns}"
+            );
+        }
         assert!(error("table:\n  t: {}\n").contains("unknown field `table`"));
         assert!(error("tables:\n  .t: {}\n").contains("not a table"));
         assert!(error(
