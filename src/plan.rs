@@ -7,18 +7,26 @@
 //!
 //! `follow` reads the keys of the rows a followed table keeps into memory,
 //! once per followed table, and every row of the following table is checked
-//! against them on its way out.
+//! against them on its way out. `also` reads the values of a column from the
+//! rows another table keeps, and the rows `keep` leaves out are read and
+//! checked against them instead of skipped.
+//!
+//! A table's filters are built once the tables they read are settled, so a
+//! table that follows one with `also`, or that `also` reads from a following
+//! one, sees the rows that table ends up with.
 
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::codec;
 use crate::dump::{Dump, Table};
 use crate::pool;
-use crate::rules::{Follow, Keys, RowFilter, TableRules, TableSettings};
+use crate::rules::{Keys, Pick, RowFilter, TableRules, TableSettings};
+use crate::stream::{self, Source};
 use crate::tsv;
 
 #[derive(Debug)]
@@ -28,6 +36,9 @@ pub struct TablePlan {
     pub rules: Option<Arc<TableRules>>,
     /// Leaves out the rows that point at rows a followed table does not keep.
     pub filter: Option<Arc<RowFilter>>,
+    /// Keeps, of the rows `keep` leaves out, those that rows other tables
+    /// keep point at.
+    pub also: Option<Arc<RowFilter>>,
     /// Rows are cut or rewritten: the dump's numbers for it no longer hold.
     pub changed: bool,
     /// Rows in the dump, where known.
@@ -48,7 +59,8 @@ pub struct PartPlan {
 pub struct FilePlan {
     /// None: an empty file.
     pub src: Option<String>,
-    /// Rows at the start of `src` to leave out.
+    /// Rows at the start of `src` that `keep` leaves out: never read, or
+    /// with `also` read for the rows it keeps.
     pub skip: u64,
     /// Rows and bytes of what is kept, where counted.
     pub counted: Option<(u64, u64)>,
@@ -63,7 +75,7 @@ impl TablePlan {
 }
 
 /// Plans every table of the dump. Tables with `keep` are counted in
-/// parallel, then the keys of the tables others follow are read.
+/// parallel, then the filters of `follow` and `also` are built.
 pub fn plan(
     dump: &Dump,
     settings: &HashMap<usize, TableSettings>,
@@ -72,21 +84,18 @@ pub fn plan(
 ) -> Result<Vec<TablePlan>> {
     let mut plans: Vec<Option<TablePlan>> = (0..dump.tables.len()).map(|_| None).collect();
     let mut cuts = Vec::new();
-    let mut following: Vec<(usize, &[Follow])> = Vec::new();
     for (i, table) in dump.tables.iter().enumerate() {
         let s = settings.get(&i);
-        if let Some(s) = s.filter(|s| !s.follow.is_empty()) {
-            following.push((i, &s.follow));
-        }
         let rules = s.and_then(|s| s.rules.clone());
         let keep = s.and_then(|s| s.keep);
+        let every_file = s.is_some_and(|s| !s.also.is_empty());
         let rows_before = dump.rows_of(table);
         match keep {
             // Nothing to leave out, mysqlsh counted.
             Some(n) if rows_before.is_some_and(|rows| rows <= n) => {
                 plans[i] = Some(whole(i, table, rules, rows_before));
             }
-            Some(n) => cuts.push((i, n, rules)),
+            Some(n) => cuts.push((i, n, every_file, rules)),
             None => plans[i] = Some(whole(i, table, rules, rows_before)),
         }
     }
@@ -96,9 +105,9 @@ pub fn plan(
         threads,
         stop,
         || Ok(()),
-        |_, (i, n, rules)| {
+        |_, (i, n, every_file, rules)| {
             let table = &dump.tables[i];
-            cut(dump, i, table, n, rules, dump.rows_of(table))
+            cut(dump, i, table, n, every_file, rules, dump.rows_of(table))
                 .with_context(|| table.id())
                 .map(|p| (i, p))
         },
@@ -107,58 +116,111 @@ pub fn plan(
         plans[i] = Some(p);
     }
     let mut plans: Vec<TablePlan> = plans.into_iter().map(|p| p.expect("planned")).collect();
-
-    // Each followed table once, whoever follows it.
-    let mut seen = HashSet::new();
-    let followed: Vec<&Follow> = following
-        .iter()
-        .flat_map(|(_, f)| f.iter())
-        .filter(|f| seen.insert((f.table, f.key)))
-        .collect();
-    let read = pool::run(
-        followed,
-        threads,
-        stop,
-        || Ok(()),
-        |_, f| {
-            let table = &dump.tables[f.table];
-            kept_keys(dump, &plans[f.table], f)
-                .with_context(|| table.id())
-                .map(|keys| ((f.table, f.key), Arc::new(keys)))
-        },
-    )?;
-    let keys: HashMap<(usize, usize), Arc<Keys>> = read.into_iter().collect();
-    for (i, follow) in following {
-        let filter = RowFilter::new(follow, |f| keys[&(f.table, f.key)].clone());
-        plans[i].filter = Some(Arc::new(filter));
-        plans[i].changed = true;
-    }
+    settle(dump, settings, &mut plans, threads, stop)?;
     Ok(plans)
 }
 
-/// The keys of the rows `plan` keeps of the table `follow` points at.
-fn kept_keys(dump: &Dump, plan: &TablePlan, follow: &Follow) -> Result<Keys> {
+/// Builds each table's `follow` and `also` filters once the tables they
+/// read are settled: what those keep is then final. Each column is read
+/// once, whoever needs it, and those that are ready are read in parallel.
+fn settle(
+    dump: &Dump,
+    settings: &HashMap<usize, TableSettings>,
+    plans: &mut [TablePlan],
+    threads: usize,
+    stop: &AtomicBool,
+) -> Result<()> {
+    // `also` only where `keep` leaves rows out for it to look at.
+    let needs = |i: usize, s: &TableSettings| -> Vec<Pick> {
+        let also = plans[i].files().any(|f| f.skip > 0);
+        s.follow
+            .iter()
+            .map(|f| f.key)
+            .chain(s.also.iter().filter(|_| also).map(|a| a.from))
+            .collect()
+    };
+    let mut waiting: Vec<(usize, &TableSettings, Vec<Pick>)> = Vec::new();
+    for (&i, s) in settings {
+        let picks = needs(i, s);
+        if !picks.is_empty() {
+            waiting.push((i, s, picks));
+        }
+    }
+    waiting.sort_by_key(|(i, _, _)| *i);
+    let mut unsettled: HashSet<usize> = waiting.iter().map(|(i, _, _)| *i).collect();
+    let mut read: HashMap<Pick, Arc<Keys>> = HashMap::new();
+    while !waiting.is_empty() {
+        let mut seen = HashSet::new();
+        let ready: Vec<Pick> = waiting
+            .iter()
+            .flat_map(|(_, _, picks)| picks.iter().copied())
+            .filter(|p| !unsettled.contains(&p.table) && !read.contains_key(p) && seen.insert(*p))
+            .collect();
+        let found = pool::run(
+            ready,
+            threads,
+            stop,
+            || Ok(()),
+            |_, p| {
+                values(dump, &plans[p.table], &p, stop)
+                    .with_context(|| dump.tables[p.table].id())
+                    .map(|v| (p, Arc::new(v)))
+            },
+        )?;
+        let mut moved = !found.is_empty();
+        read.extend(found);
+
+        let mut still = Vec::new();
+        for (i, s, picks) in waiting {
+            if !picks.iter().all(|p| read.contains_key(p)) {
+                still.push((i, s, picks));
+                continue;
+            }
+            let get = |p: &Pick| read[p].clone();
+            if !s.follow.is_empty() {
+                plans[i].filter = Some(Arc::new(RowFilter::new(&s.follow, get)));
+                plans[i].changed = true;
+            }
+            if picks.len() > s.follow.len() {
+                plans[i].also = Some(Arc::new(RowFilter::also(&s.also, get)));
+            }
+            unsettled.remove(&i);
+            moved = true;
+        }
+        waiting = still;
+        if !moved {
+            // bind refuses these first.
+            bail!("follow and also go in a circle");
+        }
+    }
+    Ok(())
+}
+
+/// The values of `pick`'s column in the rows `plan` keeps.
+fn values(dump: &Dump, plan: &TablePlan, pick: &Pick, stop: &AtomicBool) -> Result<Keys> {
     let table = &dump.tables[plan.table];
-    let mut keys = Keys::new();
+    let mut values = Keys::new();
     for file in plan.files() {
         let Some(src) = &file.src else {
             continue;
         };
-        let mut r =
-            codec::reader(&dump.path(src), table.compression).with_context(|| src.clone())?;
-        tsv::skip_lines(&mut r, file.skip).with_context(|| src.clone())?;
-        let mut failure = None;
-        let result = tsv::for_each_line(&mut r, |row| {
-            follow.add_key(row, &mut keys).map_err(|e| {
-                failure = Some(e);
-                std::io::Error::other("key")
-            })
-        });
-        if let Err(e) = result {
-            return Err(failure.unwrap_or_else(|| e.into()).context(src.clone()));
-        }
+        stream::each_row(
+            &Source {
+                path: &dump.path(src),
+                compression: table.compression,
+                skip: file.skip,
+                filter: plan.filter.as_deref(),
+                also: plan.also.as_deref(),
+                rules: None,
+                stop,
+            },
+            |row| {
+                pick.add(row, &mut values)
+                    .map_err(|e| io::Error::other(format!("{e:#}")))
+            },
+        )?;
     }
-    Ok(keys)
+    Ok(values)
 }
 
 fn whole(
@@ -190,16 +252,20 @@ fn whole(
         changed: rules.is_some(),
         rules,
         filter: None,
+        also: None,
         rows_before,
         parts,
     }
 }
 
+/// The newest `keep` rows. With `every_file` (`also`), the files before them
+/// are planned too, every row of them left out until `also` looks at it.
 fn cut(
     dump: &Dump,
     i: usize,
     table: &Table,
     keep: u64,
+    every_file: bool,
     rules: Option<Arc<TableRules>>,
     rows_before: Option<u64>,
 ) -> Result<TablePlan> {
@@ -212,7 +278,7 @@ fn cut(
     let mut cut_any = false;
     'parts: for (p, part) in table.parts.iter().enumerate().rev() {
         for name in part.files.iter().rev() {
-            if need == 0 {
+            if need == 0 && !every_file {
                 cut_any = true;
                 break 'parts;
             }
@@ -233,13 +299,14 @@ fn cut(
                 counted,
                 dst: String::new(),
             });
-            if skip > 0 {
+            if skip > 0 && !every_file {
                 break 'parts;
             }
         }
     }
 
-    let rows_before = rows_before.or(if cut_any { None } else { Some(total) });
+    let counted_all = !cut_any || every_file;
+    let rows_before = rows_before.or(if counted_all { Some(total) } else { None });
     let parts = table
         .parts
         .iter()
@@ -267,6 +334,7 @@ fn cut(
         changed: cut_any || rules.is_some(),
         rules,
         filter: None,
+        also: None,
         rows_before,
         parts,
     })
@@ -381,41 +449,98 @@ mod tests {
         assert_eq!(files.len(), 20, "every chunk is read");
         assert!(files.iter().all(|f| f.skip == 0 && f.src.is_some()));
 
-        let table = &dump.tables[orders.table];
-        let (key, stop) = (
-            crate::rules::Key::from_secret(b"test"),
-            AtomicBool::new(false),
+        // users keeps 3 and 4; orders go to users 1 to 4 in turn.
+        assert_eq!(
+            per(&dump, orders, 1),
+            HashMap::from([("3".to_string(), 7500), ("4".to_string(), 7500)])
         );
-        let mut per_user: HashMap<String, u64> = HashMap::new();
-        for file in files {
-            let path = dump.path(file.src.as_deref().unwrap());
-            crate::stream::each_row(
-                &crate::stream::Source {
-                    path: &path,
+        assert!(by_name(&dump, &plans, "users").filter.is_none());
+    }
+
+    /// How many kept rows hold each value of a column.
+    fn per(dump: &Dump, plan: &TablePlan, column: usize) -> HashMap<String, u64> {
+        let table = &dump.tables[plan.table];
+        let stop = AtomicBool::new(false);
+        let mut out: HashMap<String, u64> = HashMap::new();
+        for file in plan.files() {
+            let Some(src) = &file.src else {
+                continue;
+            };
+            stream::each_row(
+                &Source {
+                    path: &dump.path(src),
                     compression: table.compression,
                     skip: file.skip,
-                    filter: orders.filter.as_deref(),
+                    filter: plan.filter.as_deref(),
+                    also: plan.also.as_deref(),
                     rules: None,
-                    key: &key,
                     stop: &stop,
                 },
                 |row| {
-                    let user = String::from_utf8_lossy(row)
+                    let value = String::from_utf8_lossy(row)
                         .split('\t')
-                        .nth(1)
+                        .nth(column)
                         .unwrap()
                         .to_string();
-                    *per_user.entry(user).or_default() += 1;
+                    *out.entry(value).or_default() += 1;
                     Ok(())
                 },
             )
             .unwrap();
         }
-        // users keeps 3 and 4; orders go to users 1 to 4 in turn.
-        assert_eq!(
-            per_user,
-            HashMap::from([("3".to_string(), 7500), ("4".to_string(), 7500)])
+        out
+    }
+
+    fn ids(dump: &Dump, plan: &TablePlan) -> Vec<String> {
+        let mut ids: Vec<String> = per(dump, plan, 0).into_keys().collect();
+        ids.sort_by_key(|id| id.parse::<u64>().unwrap());
+        ids
+    }
+
+    #[test]
+    fn also_keeps_the_rows_kept_rows_point_at() {
+        // orders keeps 29999 and 30000, of users 4 and 1.
+        let (dump, planned) = plans(
+            "tables:\n  orders:\n    keep: 2\n  users:\n    keep: 1\n    also:\n      orders: user_id\n",
         );
-        assert!(by_name(&dump, &plans, "users").filter.is_none());
+        let users = by_name(&dump, &planned, "users");
+        assert!(users.changed && users.also.is_some() && users.filter.is_none());
+        assert_eq!(users.rows_before, Some(4));
+        assert_eq!(ids(&dump, users), ["1", "4"]);
+
+        // Nothing left out: nothing to look at.
+        let (dump, planned) = plans(
+            "tables:\n  orders:\n    keep: 2\n  users:\n    keep: 4\n    also:\n      orders: user_id\n",
+        );
+        let users = by_name(&dump, &planned, "users");
+        assert!(users.also.is_none());
+        assert_eq!(ids(&dump, users), ["1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn each_table_waits_for_the_tables_it_reads() {
+        // events (5, nothing cut) point users 1 and 2 back in beside 4, and
+        // orders follow all three.
+        let (dump, planned) = plans(
+            "tables:\n  orders:\n    follow:\n      user_id: users\n  users:\n    keep: 1\n    also:\n      events: id\n  events:\n    keep: 5\n",
+        );
+        let users = by_name(&dump, &planned, "users");
+        assert_eq!(ids(&dump, users), ["1", "2", "4"]);
+        let orders = by_name(&dump, &planned, "orders");
+        assert_eq!(
+            per(&dump, orders, 1),
+            HashMap::from([
+                ("1".to_string(), 7500),
+                ("2".to_string(), 7500),
+                ("4".to_string(), 7500)
+            ])
+        );
+
+        // A followed table that is not cut: rows pointing at none of its
+        // rows go, here none.
+        let (dump, planned) = plans("tables:\n  orders:\n    follow:\n      user_id: users\n");
+        let orders = by_name(&dump, &planned, "orders");
+        assert!(orders.changed);
+        assert_eq!(per(&dump, orders, 1).values().sum::<u64>(), 30000);
     }
 }

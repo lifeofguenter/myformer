@@ -16,15 +16,18 @@ const CHECK_EVERY: u64 = 64 * 1024;
 pub struct Source<'a> {
     pub path: &'a Path,
     pub compression: Compression,
+    /// Rows at the start of the file that `keep` leaves out.
     pub skip: u64,
+    /// Decides the rows after `skip` (`follow`).
     pub filter: Option<&'a RowFilter>,
-    pub rules: Option<&'a TableRules>,
-    pub key: &'a Key,
+    /// Decides the `skip` rows, which are otherwise never read (`also`).
+    pub also: Option<&'a RowFilter>,
+    pub rules: Option<(&'a TableRules, &'a Key)>,
     pub stop: &'a AtomicBool,
 }
 
-/// Calls `row` with every row written, without its newline: those the filter
-/// keeps, through the rules.
+/// Calls `row` with every row written, without its newline: those the
+/// filters keep, through the rules.
 pub fn each_row(src: &Source<'_>, mut row: impl FnMut(&[u8]) -> io::Result<()>) -> Result<()> {
     let name = src
         .path
@@ -32,22 +35,26 @@ pub fn each_row(src: &Source<'_>, mut row: impl FnMut(&[u8]) -> io::Result<()>) 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut r = codec::reader(src.path, src.compression).with_context(|| name.clone())?;
-    tsv::skip_lines(&mut r, src.skip).with_context(|| name.clone())?;
-    let mut editor = src.rules.map(|rules| RowEditor::new(rules, src.key));
-    let mut n = src.skip;
+    let mut n = 0;
+    if src.also.is_none() {
+        tsv::skip_lines(&mut r, src.skip).with_context(|| name.clone())?;
+        n = src.skip;
+    }
+    let mut editor = src.rules.map(|(rules, key)| RowEditor::new(rules, key));
     let mut failure = None;
     let result = tsv::for_each_line(&mut r, |line| {
         n += 1;
         if n.is_multiple_of(CHECK_EVERY) && src.stop.load(Ordering::Relaxed) {
             return Err(io::Error::other("stopped"));
         }
-        if let Some(filter) = src.filter {
+        let filter = if n <= src.skip { src.also } else { src.filter };
+        if let Some(filter) = filter {
             match filter.keeps(line) {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(e) => {
                     failure = Some(e.context(format!("row {n}")));
-                    return Err(io::Error::other("follow failed"));
+                    return Err(io::Error::other("filter failed"));
                 }
             }
         }
